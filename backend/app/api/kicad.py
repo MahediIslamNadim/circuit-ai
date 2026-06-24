@@ -1,0 +1,88 @@
+"""KiCad export API endpoints."""
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel
+from typing import Optional
+from app.models.circuit import CircuitJSON
+from app.services.kicad_export import (
+    generate_kicad_netlist,
+    generate_bom_csv,
+    generate_kicad_symbol_library,
+)
+
+router = APIRouter()
+
+
+class KiCadExportRequest(BaseModel):
+    circuit_json: CircuitJSON
+
+
+class KiCadExportResponse(BaseModel):
+    success: bool
+    netlist_xml: str
+    bom_csv: str
+    symbol_library: dict[str, str]
+    component_count: int
+    net_count: int
+    error: Optional[str] = None
+
+
+@router.post("/kicad/export", response_model=KiCadExportResponse)
+async def export_kicad(request: KiCadExportRequest):
+    """Export circuit JSON to KiCad-compatible formats.
+    
+    Returns:
+    - netlist_xml: KiCad netlist XML for PCB import
+    - bom_csv: BOM CSV for assembly/ordering
+    - symbol_library: KiCad symbol library entries
+    """
+    try:
+        circuit = request.circuit_json
+        if isinstance(circuit, dict):
+            circuit = CircuitJSON(**circuit)
+        
+        netlist_xml = generate_kicad_netlist(circuit)
+        bom_csv = generate_bom_csv(circuit)
+        symbol_library = generate_kicad_symbol_library(circuit)
+        
+        # Count unique nets
+        from collections import defaultdict
+        nets = defaultdict(list)
+        for conn in (circuit.connections or []):
+            signal = conn.signal or conn.net_name or "UNNAMED"
+            nets[signal].append(conn)
+        
+        return KiCadExportResponse(
+            success=True,
+            netlist_xml=netlist_xml,
+            bom_csv=bom_csv,
+            symbol_library=symbol_library,
+            component_count=len(circuit.components),
+            net_count=len(nets),
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/kicad/netlist", response_class=PlainTextResponse)
+async def export_netlist(request: KiCadExportRequest):
+    """Export KiCad netlist XML only."""
+    try:
+        circuit = request.circuit_json
+        if isinstance(circuit, dict):
+            circuit = CircuitJSON(**circuit)
+        return generate_kicad_netlist(circuit)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/kicad/bom-csv", response_class=PlainTextResponse)
+async def export_bom_csv(request: KiCadExportRequest):
+    """Export BOM CSV for KiCad."""
+    try:
+        circuit = request.circuit_json
+        if isinstance(circuit, dict):
+            circuit = CircuitJSON(**circuit)
+        return generate_bom_csv(circuit)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))

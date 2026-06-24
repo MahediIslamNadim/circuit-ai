@@ -1,0 +1,178 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="900" viewBox="0 0 1400 900" style="background:#FAFAFA;font-family:Arial,Helvetica,sans-serif">
+  <defs>    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">      <circle cx="10" cy="10" r="0.5" fill="#BDBDBD"/>    </pattern>  </defs>  <rect width="1400" height="900" fill="url(#grid)"/>
+  <text x="700.0" y="28" text-anchor="middle" font-size="20" font-weight="bold" fill="#212121">Flight Controller Core</text>
+  <text x="700.0" y="48" text-anchor="middle" font-size="12" fill="#757575">STM32F405-based flight controller with MPU6000 IMU and BMP280 barometer</text>
+  <line x1="30" y1="50" x2="30" y2="250" stroke="#546E7A" stroke-width="12" stroke-linecap="round" opacity="0.15"/>
+  <text x="46" y="154.0" font-size="8" font-weight="bold" fill="#546E7A">GND</text>
+  <line x1="30" y1="270" x2="30" y2="470" stroke="#D32F2F" stroke-width="12" stroke-linecap="round" opacity="0.15"/>
+  <text x="46" y="374.0" font-size="8" font-weight="bold" fill="#D32F2F">VCC_3V3</text>
+  <polyline points="350,251 480.0,251 480.0,119 610,119" fill="none" stroke="#37474F" stroke-width="1.2" opacity="0.8"/>
+  <text x="484.0" y="181.0" font-size="8" fill="#37474F" opacity="0.9">SPI1_SCK</text>
+  <polyline points="350,295 480.0,295 480.0,141 610,141" fill="none" stroke="#37474F" stroke-width="1.2" opacity="0.8"/>
+  <text x="484.0" y="214.0" font-size="8" fill="#37474F" opacity="0.9">SPI1_MOSI</text>
+  <polyline points="350,273 480.0,273 480.0,163 610,163" fill="none" stroke="#37474F" stroke-width="1.2" opacity="0.8"/>
+  <text x="484.0" y="214.0" font-size="8" fill="#37474F" opacity="0.9">SPI1_MISO</text>
+  <polyline points="350,229 480.0,229 480.0,185 610,185" fill="none" stroke="#37474F" stroke-width="1.2" opacity="0.8"/>
+  <text x="484.0" y="203.0" font-size="8" fill="#37474F" opacity="0.9">SPI1_NSS_IMU</text>
+  <polyline points="350,383 480.0,383 480.0,303 610,303" fill="none" stroke="#37474F" stroke-width="1.2" opacity="0.8"/>
+  <text x="484.0" y="339.0" font-size="8" fill="#37474F" opacity="0.9">I2C2_SCL</text>
+  <polyline points="350,405 480.0,405 480.0,281 610,281" fill="none" stroke="#37474F" stroke-width="1.2" opacity="0.8"/>
+  <text x="484.0" y="339.0" font-size="8" fill="#37474F" opacity="0.9">I2C2_SDA</text>
+  <polyline points="610,207 480.0,207 480.0,141 350,141" fill="none" stroke="#37474F" stroke-width="1.2" opacity="0.8"/>
+  <text x="484.0" y="170.0" font-size="8" fill="#37474F" opacity="0.9">IMU_INT</text>
+  <rect x="150" y="60" width="200" height="537" rx="6" ry="6" fill="#E3F2FD" stroke="#1565C0" stroke-width="1.5"/>
+  <text x="158" y="77" font-size="13" font-weight="bold" fill="#0D47A1">U1</text>
+  <text x="158" y="90" font-size="10" fill="#1565C0">STM32F405RGT6</text>
+  <circle cx="350" cy="97" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="100" font-size="9" fill="#1976D2">VBAT</text>
+  <text x="346" y="100" text-anchor="end" font-size="7" fill="#9E9E9E">1</text>
+  <circle cx="350" cy="119" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="122" font-size="9" fill="#1976D2">NRST</text>
+  <text x="346" y="122" text-anchor="end" font-size="7" fill="#9E9E9E">7</text>
+  <circle cx="350" cy="141" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="144" font-size="9" fill="#1976D2">PA0</text>
+  <text x="346" y="144" text-anchor="end" font-size="7" fill="#9E9E9E">10</text>
+  <circle cx="350" cy="163" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="166" font-size="9" fill="#1976D2">PA1</text>
+  <text x="346" y="166" text-anchor="end" font-size="7" fill="#9E9E9E">11</text>
+  <circle cx="350" cy="185" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="188" font-size="9" fill="#1976D2">PA2</text>
+  <text x="346" y="188" text-anchor="end" font-size="7" fill="#9E9E9E">12</text>
+  <circle cx="350" cy="207" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="210" font-size="9" fill="#1976D2">PA3</text>
+  <text x="346" y="210" text-anchor="end" font-size="7" fill="#9E9E9E">13</text>
+  <circle cx="350" cy="229" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="232" font-size="9" fill="#1976D2">PA4_SPI1_NSS</text>
+  <text x="346" y="232" text-anchor="end" font-size="7" fill="#9E9E9E">14</text>
+  <circle cx="350" cy="251" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="254" font-size="9" fill="#1976D2">PA5_SPI1_SCK</text>
+  <text x="346" y="254" text-anchor="end" font-size="7" fill="#9E9E9E">15</text>
+  <circle cx="350" cy="273" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="276" font-size="9" fill="#1976D2">PA6_SPI1_MISO</text>
+  <text x="346" y="276" text-anchor="end" font-size="7" fill="#9E9E9E">16</text>
+  <circle cx="350" cy="295" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="298" font-size="9" fill="#1976D2">PA7_SPI1_MOSI</text>
+  <text x="346" y="298" text-anchor="end" font-size="7" fill="#9E9E9E">17</text>
+  <circle cx="350" cy="317" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="320" font-size="9" fill="#1976D2">PB0</text>
+  <text x="346" y="320" text-anchor="end" font-size="7" fill="#9E9E9E">18</text>
+  <circle cx="350" cy="339" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="342" font-size="9" fill="#1976D2">PB1</text>
+  <text x="346" y="342" text-anchor="end" font-size="7" fill="#9E9E9E">19</text>
+  <circle cx="350" cy="361" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="364" font-size="9" fill="#1976D2">PB2</text>
+  <text x="346" y="364" text-anchor="end" font-size="7" fill="#9E9E9E">20</text>
+  <circle cx="350" cy="383" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="386" font-size="9" fill="#1976D2">PB10_I2C2_SCL</text>
+  <text x="346" y="386" text-anchor="end" font-size="7" fill="#9E9E9E">29</text>
+  <circle cx="350" cy="405" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="408" font-size="9" fill="#1976D2">PB11_I2C2_SDA</text>
+  <text x="346" y="408" text-anchor="end" font-size="7" fill="#9E9E9E">30</text>
+  <circle cx="350" cy="427" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="430" font-size="9" fill="#1976D2">PA8</text>
+  <text x="346" y="430" text-anchor="end" font-size="7" fill="#9E9E9E">42</text>
+  <circle cx="350" cy="449" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="452" font-size="9" fill="#1976D2">PA9</text>
+  <text x="346" y="452" text-anchor="end" font-size="7" fill="#9E9E9E">43</text>
+  <circle cx="350" cy="471" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="474" font-size="9" fill="#1976D2">VDD_1</text>
+  <text x="346" y="474" text-anchor="end" font-size="7" fill="#9E9E9E">49</text>
+  <circle cx="350" cy="493" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="496" font-size="9" fill="#1976D2">VDD_2</text>
+  <text x="346" y="496" text-anchor="end" font-size="7" fill="#9E9E9E">50</text>
+  <circle cx="350" cy="515" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="518" font-size="9" fill="#1976D2">BOOT0</text>
+  <text x="346" y="518" text-anchor="end" font-size="7" fill="#9E9E9E">60</text>
+  <circle cx="350" cy="537" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="540" font-size="9" fill="#1976D2">VDDA</text>
+  <text x="346" y="540" text-anchor="end" font-size="7" fill="#9E9E9E">63</text>
+  <circle cx="350" cy="559" r="3" fill="#1976D2" stroke="#1976D2" stroke-width="0.5"/>
+  <text x="356" y="562" font-size="9" fill="#1976D2">VSSA</text>
+  <text x="346" y="562" text-anchor="end" font-size="7" fill="#9E9E9E">64</text>
+  <rect x="410" y="60" width="200" height="229" rx="6" ry="6" fill="#E8F5E9" stroke="#2E7D32" stroke-width="1.5"/>
+  <text x="418" y="77" font-size="13" font-weight="bold" fill="#1B5E20">U2</text>
+  <text x="418" y="90" font-size="10" fill="#2E7D32">MPU-6000</text>
+  <text x="602" y="77" text-anchor="end" font-size="10" fill="#757575">MPU-6000</text>
+  <circle cx="610" cy="97" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="100" font-size="9" fill="#388E3C">VDD</text>
+  <text x="606" y="100" text-anchor="end" font-size="7" fill="#9E9E9E">1</text>
+  <circle cx="610" cy="119" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="122" font-size="9" fill="#388E3C">SCL_SPC</text>
+  <text x="606" y="122" text-anchor="end" font-size="7" fill="#9E9E9E">8</text>
+  <circle cx="610" cy="141" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="144" font-size="9" fill="#388E3C">SDA_SDI</text>
+  <text x="606" y="144" text-anchor="end" font-size="7" fill="#9E9E9E">9</text>
+  <circle cx="610" cy="163" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="166" font-size="9" fill="#388E3C">AD0_SDO</text>
+  <text x="606" y="166" text-anchor="end" font-size="7" fill="#9E9E9E">10</text>
+  <circle cx="610" cy="185" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="188" font-size="9" fill="#388E3C">CS</text>
+  <text x="606" y="188" text-anchor="end" font-size="7" fill="#9E9E9E">11</text>
+  <circle cx="610" cy="207" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="210" font-size="9" fill="#388E3C">INT</text>
+  <text x="606" y="210" text-anchor="end" font-size="7" fill="#9E9E9E">13</text>
+  <circle cx="610" cy="229" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="232" font-size="9" fill="#388E3C">GND</text>
+  <text x="606" y="232" text-anchor="end" font-size="7" fill="#9E9E9E">18</text>
+  <circle cx="610" cy="251" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="254" font-size="9" fill="#388E3C">RESV</text>
+  <text x="606" y="254" text-anchor="end" font-size="7" fill="#9E9E9E">24</text>
+  <rect x="410" y="200" width="200" height="229" rx="6" ry="6" fill="#E8F5E9" stroke="#2E7D32" stroke-width="1.5"/>
+  <text x="418" y="217" font-size="13" font-weight="bold" fill="#1B5E20">U3</text>
+  <text x="418" y="230" font-size="10" fill="#2E7D32">BMP280</text>
+  <text x="602" y="217" text-anchor="end" font-size="10" fill="#757575">BMP280</text>
+  <circle cx="610" cy="237" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="240" font-size="9" fill="#388E3C">GND</text>
+  <text x="606" y="240" text-anchor="end" font-size="7" fill="#9E9E9E">1</text>
+  <circle cx="610" cy="259" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="262" font-size="9" fill="#388E3C">CSB</text>
+  <text x="606" y="262" text-anchor="end" font-size="7" fill="#9E9E9E">2</text>
+  <circle cx="610" cy="281" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="284" font-size="9" fill="#388E3C">SDI</text>
+  <text x="606" y="284" text-anchor="end" font-size="7" fill="#9E9E9E">3</text>
+  <circle cx="610" cy="303" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="306" font-size="9" fill="#388E3C">SCK</text>
+  <text x="606" y="306" text-anchor="end" font-size="7" fill="#9E9E9E">4</text>
+  <circle cx="610" cy="325" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="328" font-size="9" fill="#388E3C">SDO</text>
+  <text x="606" y="328" text-anchor="end" font-size="7" fill="#9E9E9E">5</text>
+  <circle cx="610" cy="347" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="350" font-size="9" fill="#388E3C">VDDIO</text>
+  <text x="606" y="350" text-anchor="end" font-size="7" fill="#9E9E9E">6</text>
+  <circle cx="610" cy="369" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="372" font-size="9" fill="#388E3C">GND</text>
+  <text x="606" y="372" text-anchor="end" font-size="7" fill="#9E9E9E">7</text>
+  <circle cx="610" cy="391" r="3" fill="#388E3C" stroke="#388E3C" stroke-width="0.5"/>
+  <text x="616" y="394" font-size="9" fill="#388E3C">VDD</text>
+  <text x="606" y="394" text-anchor="end" font-size="7" fill="#9E9E9E">8</text>
+  <rect x="670" y="60" width="200" height="97" rx="6" ry="6" fill="#F5F5F5" stroke="#757575" stroke-width="1.5"/>
+  <text x="678" y="77" font-size="13" font-weight="bold" fill="#424242">C1</text>
+  <text x="678" y="90" font-size="10" fill="#757575">CL10B104KB8NNNC</text>
+  <text x="862" y="77" text-anchor="end" font-size="10" fill="#757575">100nF</text>
+  <circle cx="870" cy="97" r="3" fill="#9E9E9E" stroke="#9E9E9E" stroke-width="0.5"/>
+  <text x="876" y="100" font-size="9" fill="#9E9E9E">1</text>
+  <text x="866" y="100" text-anchor="end" font-size="7" fill="#9E9E9E">1</text>
+  <circle cx="870" cy="119" r="3" fill="#9E9E9E" stroke="#9E9E9E" stroke-width="0.5"/>
+  <text x="876" y="122" font-size="9" fill="#9E9E9E">2</text>
+  <text x="866" y="122" text-anchor="end" font-size="7" fill="#9E9E9E">2</text>
+  <rect x="670" y="200" width="200" height="97" rx="6" ry="6" fill="#F5F5F5" stroke="#757575" stroke-width="1.5"/>
+  <text x="678" y="217" font-size="13" font-weight="bold" fill="#424242">C2</text>
+  <text x="678" y="230" font-size="10" fill="#757575">CL10B104KB8NNNC</text>
+  <text x="862" y="217" text-anchor="end" font-size="10" fill="#757575">100nF</text>
+  <circle cx="870" cy="237" r="3" fill="#9E9E9E" stroke="#9E9E9E" stroke-width="0.5"/>
+  <text x="876" y="240" font-size="9" fill="#9E9E9E">1</text>
+  <text x="866" y="240" text-anchor="end" font-size="7" fill="#9E9E9E">1</text>
+  <circle cx="870" cy="259" r="3" fill="#9E9E9E" stroke="#9E9E9E" stroke-width="0.5"/>
+  <text x="876" y="262" font-size="9" fill="#9E9E9E">2</text>
+  <text x="866" y="262" text-anchor="end" font-size="7" fill="#9E9E9E">2</text>
+  <rect x="670" y="340" width="200" height="97" rx="6" ry="6" fill="#F5F5F5" stroke="#757575" stroke-width="1.5"/>
+  <text x="678" y="357" font-size="13" font-weight="bold" fill="#424242">C3</text>
+  <text x="678" y="370" font-size="10" fill="#757575">CL10B104KB8NNNC</text>
+  <text x="862" y="357" text-anchor="end" font-size="10" fill="#757575">100nF</text>
+  <circle cx="870" cy="377" r="3" fill="#9E9E9E" stroke="#9E9E9E" stroke-width="0.5"/>
+  <text x="876" y="380" font-size="9" fill="#9E9E9E">1</text>
+  <text x="866" y="380" text-anchor="end" font-size="7" fill="#9E9E9E">1</text>
+  <circle cx="870" cy="399" r="3" fill="#9E9E9E" stroke="#9E9E9E" stroke-width="0.5"/>
+  <text x="876" y="402" font-size="9" fill="#9E9E9E">2</text>
+  <text x="866" y="402" text-anchor="end" font-size="7" fill="#9E9E9E">2</text>
+</svg>

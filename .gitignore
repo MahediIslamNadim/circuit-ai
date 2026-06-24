@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+backend/venv/
+venv/
+.venv/
+
+# Secrets / env
+.env
+backend/.env
+frontend/.env.local
+
+# Databases
+*.db
+*.db-wal
+*.db-shm
+backend/data/*.db*
+
+# Node / Next.js
+node_modules/
+frontend/.next/
+frontend/out/
+*.tsbuildinfo
+
+# Logs / OS
+*.log
+*:Zone.Identifier
+.DS_Store

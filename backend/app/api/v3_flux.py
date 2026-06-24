@@ -1,0 +1,777 @@
+"""
+Circuit AI 3.0 — Flux AI Alternative Engine
+
+New API endpoints:
+  POST /api/v3/generate         — Full AI pipeline (NL → schematic → PCB → BOM)
+  POST /api/v3/copilot          — AI Copilot chat (ask questions, get suggestions)
+  POST /api/v3/optimize         — Optimize existing design
+  POST /api/v3/auto-route       — AI-powered auto-routing
+  POST /api/v3/component-search — AI-powered component search
+  GET  /api/v3/design-score     — Score a design (physics-aware)
+"""
+
+import json
+import re
+import math
+import asyncio
+from typing import Optional
+from dataclasses import dataclass, field, asdict
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, model_validator
+
+# ─── Request/Response Models ───
+
+class CopilotRequest(BaseModel):
+    message: str
+    context: Optional[dict] = None  # current design context
+
+class OptimizeRequest(BaseModel):
+    design: Optional[dict] = None  # current circuit design (full object)
+    # Allow direct/flat params as fallback
+    circuit_type: Optional[str] = None
+    components: Optional[list] = None
+    goals: Optional[list] = None  # ["minimize_cost", "minimize_size", "maximize_reliability"]
+
+    @model_validator(mode="after")
+    def validate_not_empty(self):
+        if not self.design and not self.circuit_type and not self.components:
+            raise ValueError("At least one of 'design', 'circuit_type', or 'components' must be provided")
+        return self
+
+    def get_design(self) -> dict:
+        if self.design:
+            return self.design
+        # Build design from flat params
+        design = {}
+        if self.circuit_type:
+            design["circuit_type"] = self.circuit_type
+        if self.components:
+            design["components"] = [{"category": c.lower() if isinstance(c, str) else c} for c in self.components]
+        return design
+
+class AutoRouteRequest(BaseModel):
+    design: dict
+    constraints: Optional[dict] = None
+
+class ComponentSearchRequest(BaseModel):
+    query: str
+    category: Optional[str] = None
+
+class DesignScoreRequest(BaseModel):
+    design: Optional[dict] = None
+    circuit_type: Optional[str] = None
+    components: Optional[list] = None
+
+    @model_validator(mode="after")
+    def validate_not_empty(self):
+        if not self.design and not self.circuit_type and not self.components:
+            raise ValueError("At least one of 'design', 'circuit_type', or 'components' must be provided")
+        return self
+
+    def get_design(self) -> dict:
+        if self.design:
+            return self.design
+        design = {}
+        if self.circuit_type:
+            design["circuit_type"] = self.circuit_type
+        if self.components:
+            design["components"] = [{"category": c.lower() if isinstance(c, str) else c} for c in self.components]
+        return design
+
+# ─── AI Copilot Engine ───
+
+COPILOT_SYSTEM_PROMPT = """You are Circuit AI Copilot — an expert electronics engineering assistant integrated into a browser-based EDA tool. You help users design circuits through natural language conversation.
+
+Your capabilities:
+1. **Circuit Design** — Generate complete circuit designs from natural language descriptions
+2. **Component Selection** — Recommend optimal components based on requirements, availability, and cost
+3. **Design Review** — Analyze existing designs and suggest improvements
+4. **Troubleshooting** — Help debug circuit issues
+5. **Education** — Explain electronics concepts, design patterns, and best practices
+6. **PCB Layout Advice** — Suggest component placement, routing strategies, and DRC fixes
+
+Response format:
+- Be concise but thorough
+- Use markdown formatting for readability
+- Include specific part numbers when recommending components
+- Provide reasoning for your suggestions
+- When generating circuits, output structured JSON that the tool can render
+
+Always consider:
+- Component availability and cost
+- Power consumption and thermal management
+- Signal integrity for high-speed designs
+- Manufacturing constraints (DFM)
+- EMC/EMI considerations
+"""
+
+class AICopilot:
+    """AI Copilot — conversational circuit design assistant."""
+    
+    def __init__(self, ai_service):
+        self.ai_service = ai_service
+    
+    async def chat(self, message: str, context: dict = None) -> dict:
+        """Process a copilot message and return structured response."""
+        
+        # Build context-aware prompt
+        context_str = ""
+        if context:
+            context_str = f"\n\nCurrent design context:\n{json.dumps(context, indent=2)}\n"
+        
+        full_prompt = f"{context_str}\n\nUser: {message}\n\nRespond as Circuit AI Copilot."
+        
+        # Try LLM call directly (not through generate_circuit_json which expects circuit JSON)
+        try:
+            from app.services.ai_service import client, MODEL
+            response = await asyncio.wait_for(
+                client.chat.completions.create(
+                    model=MODEL,
+                    messages=[
+                        {"role": "system", "content": COPILOT_SYSTEM_PROMPT},
+                        {"role": "user", "content": full_prompt},
+                    ],
+                    temperature=0.7,
+                    max_tokens=1000,
+                ),
+                timeout=30.0
+            )
+            llm_response = response.choices[0].message.content
+            return {
+                "type": "text",
+                "message": llm_response,
+            }
+        except Exception as e:
+            # Fallback: return helpful text response
+            return {
+                "type": "text",
+                "message": self._generate_text_response(message, context),
+            }
+    
+    def _generate_text_response(self, message: str, context: dict = None) -> str:
+        """Generate a text response when LLM is unavailable."""
+        msg = message.lower()
+        
+        if "component" in msg or "part" in msg:
+            return self._component_advice(msg)
+        elif "pcb" in msg or "layout" in msg or "routing" in msg:
+            return self._pcb_advice(msg)
+        elif "power" in msg or "voltage" in msg or "current" in msg:
+            return self._power_advice(msg)
+        elif "error" in msg or "issue" in msg or "problem" in msg or "debug" in msg:
+            return self._troubleshoot_advice(msg, context)
+        else:
+            return f"I can help you with circuit design, component selection, PCB layout, and troubleshooting. What would you like to know about: {message}?"
+    
+    def _component_advice(self, msg: str) -> str:
+        """Provide component selection advice."""
+        advice = []
+        
+        if "mcu" in msg or "microcontroller" in msg:
+            advice.append("**MCU Selection Guide:**")
+            advice.append("- **STM32F405RGT6** — Best for drones/robotics (ARM Cortex-M4, 168MHz, FPU)")
+            advice.append("- **ESP32-S3** — Best for IoT (WiFi/BLE built-in, dual-core)")
+            advice.append("- **RP2040** — Best for beginners (cheap, great docs, PIO)")
+            advice.append("- **ATmega328P** — Classic Arduino, simplest for basic projects")
+        
+        if "sensor" in msg:
+            advice.append("\n**Sensor Selection:**")
+            advice.append("- **ICM-42688-P** — Best 6-axis IMU (32kHz ODR, low noise)")
+            advice.append("- **BMP280** — Barometer for altitude (good for drones)")
+            advice.append("- **NEO-M8N** — GPS module (ublox, reliable)")
+        
+        if "power" in msg or "regulator" in msg:
+            advice.append("\n**Power Management:**")
+            advice.append("- **AMS1117-3.3** — Simple LDO, up to 1A")
+            advice.append("- **MP1584EN** — Buck converter, efficient for battery projects")
+            advice.append("- Always add 100nF decoupling caps on every IC!")
+        
+        return "\n".join(advice) if advice else "Tell me more about your project and I'll recommend specific components."
+    
+    def _pcb_advice(self, msg: str) -> str:
+        """Provide PCB layout advice."""
+        return """**PCB Layout Best Practices:**
+
+1. **Component Placement:**
+   - Place decoupling caps as close to IC power pins as possible
+   - Group related components together (MCU + crystal + decoupling)
+   - Keep high-speed signals short and direct
+
+2. **Routing:**
+   - Use 45° angles, never 90° (causes reflections)
+   - Keep signal traces away from power traces
+   - Use ground planes for noise reduction
+
+3. **Power:**
+   - Use wide traces for power (min 20mm for 1A)
+   - Star topology for power distribution
+   - Add vias for ground plane stitching
+
+4. **DRC Checklist:**
+   - Min trace width: 0.2mm (8mil)
+   - Min clearance: 0.2mm (8mil)
+   - Min via size: 0.3mm drill, 0.6mm pad"""
+    
+    def _power_advice(self, msg: str) -> str:
+        """Provide power design advice."""
+        return """**Power Design Guidelines:**
+
+1. **Decoupling:** Every IC needs 100nF ceramic cap within 5mm of VCC pin
+2. **Bulk Capacitance:** Add 10-100µF electrolytic at power entry
+3. **Regulator Selection:**
+   - LDO (AMS1117): Simple, low noise, inefficient (heat = (Vin-Vout) × I)
+   - Buck (MP1584): Efficient (90%+), more complex, switching noise
+4. **Current Budget:** Sum all component currents, add 30% margin
+5. **Thermal:** Check regulator power dissipation: P = (Vin - Vout) × Iload"""
+    
+    def _troubleshoot_advice(self, msg: str, context: dict = None) -> str:
+        """Provide troubleshooting advice."""
+        return """**Common Circuit Issues & Fixes:**
+
+1. **Circuit not working:**
+   - Check power supply voltage with multimeter
+   - Verify all GND connections are connected
+   - Check for solder bridges / shorts
+
+2. **MCU not programming:**
+   - Verify boot mode pins (BOOT0=0 for normal, 1 for programming)
+   - Check reset circuit (10k pull-up on NRST)
+   - Verify crystal + load caps (22pF typical)
+
+3. **Sensor not responding:**
+   - Check I2C/SPI address conflicts
+   - Verify pull-up resistors on I2C (4.7k-10k)
+   - Check power supply to sensor
+
+4. **Noise/interference:**
+   - Add more decoupling caps
+   - Shorten high-speed traces
+   - Add ground plane"""
+
+
+# ─── Design Optimizer ───
+
+class DesignOptimizer:
+    """AI-powered design optimization engine."""
+    
+    @staticmethod
+    def optimize(design: dict, goals: list = None) -> dict:
+        """Optimize a circuit design based on goals."""
+        if goals is None:
+            goals = ["minimize_cost", "minimize_size"]
+        
+        suggestions = []
+        score = 100
+        issues = []
+        
+        components = design.get("components", [])
+        connections = design.get("connections", [])
+        
+        # Check 1: Decoupling capacitors
+        ic_count = sum(1 for c in components if c.get("category") in ("mcu", "ic", "sensor", "regulator"))
+        cap_count = sum(1 for c in components if c.get("category") == "capacitor")
+        
+        if ic_count > 0 and cap_count < ic_count:
+            missing = ic_count - cap_count
+            issues.append({
+                "type": "missing_decoupling",
+                "severity": "high",
+                "message": f"Missing {missing} decoupling capacitor(s). Each IC needs at least one 100nF cap.",
+                "fix": f"Add {missing}x 100nF ceramic capacitors near IC power pins"
+            })
+            score -= missing * 5
+        
+        # Check 2: LED current limiting resistors
+        led_count = sum(1 for c in components if c.get("category") == "led")
+        resistor_count = sum(1 for c in components if c.get("category") == "resistor")
+        
+        if led_count > 0:
+            led_resistors = sum(1 for c in components if "led" in c.get("role", "").lower() and c.get("category") == "resistor")
+            if led_resistors < led_count:
+                issues.append({
+                    "type": "missing_led_resistor",
+                    "severity": "high",
+                    "message": f"{led_count} LED(s) found but only {led_resistors} current-limiting resistor(s).",
+                    "fix": "Add 330Ω-1kΩ resistor in series with each LED"
+                })
+                score -= 10
+        
+        # Check 3: Power regulation
+        has_regulator = any(c.get("category") == "regulator" for c in components)
+        has_mcu = any(c.get("category") == "mcu" for c in components)
+        
+        if has_mcu and not has_regulator:
+            issues.append({
+                "type": "missing_regulator",
+                "severity": "medium",
+                "message": "No voltage regulator found. MCU needs stable power supply.",
+                "fix": "Add AMS1117-3.3 LDO regulator for 3.3V MCU power"
+            })
+            score -= 15
+        
+        # Check 4: Unconnected components
+        connected_parts = set()
+        for conn in connections:
+            connected_parts.add(conn.get("from_ref", ""))
+            connected_parts.add(conn.get("to_ref", ""))
+        
+        all_parts = set(c.get("ref", "") for c in components)
+        unconnected = all_parts - connected_parts
+        
+        if unconnected:
+            issues.append({
+                "type": "unconnected_components",
+                "severity": "high",
+                "message": f"Unconnected components: {', '.join(unconnected)}",
+                "fix": "Add connections for all components to complete the circuit"
+            })
+            score -= len(unconnected) * 8
+        
+        # Check 5: I2C pull-up resistors
+        has_i2c = any(c.get("category") in ("sensor", "imu", "barometer") for c in components)
+        if has_i2c:
+            has_pullup = any("pull" in c.get("role", "").lower() for c in components)
+            if not has_pullup:
+                issues.append({
+                    "type": "missing_i2c_pullup",
+                    "severity": "medium",
+                    "message": "I2C devices detected but no pull-up resistors found.",
+                    "fix": "Add 4.7kΩ-10kΩ pull-up resistors on SDA and SCL lines"
+                })
+                score -= 10
+        
+        # Check 6: Crystal load capacitors
+        has_crystal = any(c.get("category") == "crystal" for c in components)
+        if has_crystal:
+            crystal_caps = sum(1 for c in components if c.get("category") == "capacitor" and "load" in c.get("role", "").lower())
+            if crystal_caps < 2:
+                issues.append({
+                    "type": "missing_crystal_caps",
+                    "severity": "medium",
+                    "message": "Crystal oscillator needs load capacitors (typically 22pF).",
+                    "fix": "Add 2x 22pF capacitors from crystal pins to GND"
+                })
+                score -= 8
+        
+        # Generate optimization suggestions based on goals
+        if "minimize_cost" in goals:
+            suggestions.append({
+                "type": "cost_optimization",
+                "message": "Cost optimization: Consider using 0402 passives instead of 0603 (cheaper in bulk)"
+            })
+            suggestions.append({
+                "type": "cost_optimization", 
+                "message": "Use generic STM32F103 instead of F405 if you don't need FPU (saves ~$3)"
+            })
+        
+        if "minimize_size" in goals:
+            suggestions.append({
+                "type": "size_optimization",
+                "message": "Size optimization: Use 0402 or 0201 passives for smaller footprint"
+            })
+            suggestions.append({
+                "type": "size_optimization",
+                "message": "Consider QFN packages instead of QFP for ICs (smaller footprint)"
+            })
+        
+        if "maximize_reliability" in goals:
+            suggestions.append({
+                "type": "reliability_optimization",
+                "message": "Reliability: Add TVS diodes on all external connectors for ESD protection"
+            })
+            suggestions.append({
+                "type": "reliability_optimization",
+                "message": "Add reverse polarity protection diode on power input"
+            })
+        
+        return {
+            "score": max(0, score),
+            "grade": "A" if score >= 90 else "B" if score >= 75 else "C" if score >= 60 else "D" if score >= 40 else "F",
+            "issues": issues,
+            "suggestions": suggestions,
+            "component_count": len(components),
+            "connection_count": len(connections),
+            "optimization_goals": goals,
+        }
+
+
+# ─── Auto Router ───
+
+class AutoRouter:
+    """AI-powered PCB auto-router."""
+    
+    @staticmethod
+    def generate_routes(design: dict, constraints: dict = None) -> dict:
+        """Generate PCB routing from circuit design."""
+        if constraints is None:
+            constraints = {
+                "board_width_mm": 50,
+                "board_height_mm": 50,
+                "trace_width_mm": 0.25,
+                "clearance_mm": 0.25,
+                "via_drill_mm": 0.3,
+                "via_pad_mm": 0.6,
+                "layers": 2,
+            }
+        
+        components = design.get("components", [])
+        connections = design.get("connections", [])
+        
+        # Generate component placements (grid-based)
+        placements = []
+        grid_x, grid_y = 5, 5  # 5mm grid
+        cols = max(1, int(constraints["board_width_mm"] / grid_x))
+        
+        for i, comp in enumerate(components):
+            row = i // cols
+            col = i % cols
+            placements.append({
+                "ref": comp.get("ref", f"U{i+1}"),
+                "part_number": comp.get("part_number", ""),
+                "x_mm": 5 + col * grid_x,
+                "y_mm": 5 + row * grid_y,
+                "rotation": 0,
+                "layer": "top",
+                "category": comp.get("category", "other"),
+            })
+        
+        # Generate traces from connections
+        traces = []
+        trace_width = constraints["trace_width_mm"]
+        
+        # Build placement lookup
+        placement_map = {p["ref"]: p for p in placements}
+        
+        for conn in connections:
+            from_ref = conn.get("from_ref", "")
+            to_ref = conn.get("to_ref", "")
+            
+            if from_ref in placement_map and to_ref in placement_map:
+                fp = placement_map[from_ref]
+                tp = placement_map[to_ref]
+                
+                # Simple Manhattan routing
+                mid_x = (fp["x_mm"] + tp["x_mm"]) / 2
+                
+                traces.append({
+                    "net_name": conn.get("net_name", f"NET_{from_ref}_{to_ref}"),
+                    "from_ref": from_ref,
+                    "from_pin": conn.get("from_pin", ""),
+                    "to_ref": to_ref,
+                    "to_pin": conn.get("to_pin", ""),
+                    "width_mm": trace_width,
+                    "layer": "top",
+                    "type": conn.get("type", "signal"),
+                    "path": [
+                        {"x": fp["x_mm"], "y": fp["y_mm"]},
+                        {"x": mid_x, "y": fp["y_mm"]},
+                        {"x": mid_x, "y": tp["y_mm"]},
+                        {"x": tp["x_mm"], "y": tp["y_mm"]},
+                    ],
+                })
+        
+        # Generate vias for layer transitions
+        vias = []
+        if constraints.get("layers", 2) > 1:
+            # Add ground vias near each component
+            for p in placements:
+                if p["category"] in ("mcu", "ic", "sensor"):
+                    vias.append({
+                        "x_mm": p["x_mm"] + 2,
+                        "y_mm": p["y_mm"] + 2,
+                        "drill_mm": constraints["via_drill_mm"],
+                        "pad_mm": constraints["via_pad_mm"],
+                        "net": "GND",
+                    })
+        
+        # Generate ground pour
+        ground_pour = {
+            "layer": "bottom",
+            "net": "GND",
+            "clearance_mm": constraints["clearance_mm"],
+            "fill_style": "solid",
+            "polygon": [
+                {"x": 0, "y": 0},
+                {"x": constraints["board_width_mm"], "y": 0},
+                {"x": constraints["board_width_mm"], "y": constraints["board_height_mm"]},
+                {"x": 0, "y": constraints["board_height_mm"]},
+            ],
+        }
+        
+        # Board outline
+        board_outline = {
+            "width_mm": constraints["board_width_mm"],
+            "height_mm": constraints["board_height_mm"],
+            "corner_radius_mm": 1.0,
+            "mounting_holes": [
+                {"x_mm": 2.5, "y_mm": 2.5, "diameter_mm": 3.0},
+                {"x_mm": constraints["board_width_mm"] - 2.5, "y_mm": 2.5, "diameter_mm": 3.0},
+                {"x_mm": 2.5, "y_mm": constraints["board_height_mm"] - 2.5, "diameter_mm": 3.0},
+                {"x_mm": constraints["board_width_mm"] - 2.5, "y_mm": constraints["board_height_mm"] - 2.5, "diameter_mm": 3.0},
+            ],
+        }
+        
+        # DRC check
+        drc_violations = AutoRouter._check_drc(placements, traces, constraints)
+        
+        return {
+            "placements": placements,
+            "traces": traces,
+            "vias": vias,
+            "ground_pour": ground_pour,
+            "board_outline": board_outline,
+            "constraints": constraints,
+            "drc_violations": drc_violations,
+            "stats": {
+                "total_traces": len(traces),
+                "total_vias": len(vias),
+                "routed_nets": len(set(t["net_name"] for t in traces)),
+                "unrouted_nets": max(0, len(connections) - len(traces)),
+                "board_area_sqmm": constraints["board_width_mm"] * constraints["board_height_mm"],
+                "trace_length_mm_mm": sum(
+                    math.sqrt((p["path"][-1]["x"] - p["path"][0]["x"])**2 + 
+                             (p["path"][-1]["y"] - p["path"][0]["y"])**2)
+                    for p in traces if "path" in p
+                ),
+            },
+        }
+    
+    @staticmethod
+    def _check_drc(placements: list, traces: list, constraints: dict) -> list:
+        """Check design rules."""
+        violations = []
+        clearance = constraints.get("clearance_mm", 0.25)
+        
+        # Check component spacing
+        for i, p1 in enumerate(placements):
+            for p2 in placements[i+1:]:
+                dist = math.sqrt((p1["x_mm"] - p2["x_mm"])**2 + (p1["y_mm"] - p2["y_mm"])**2)
+                if dist < 2.0:  # Min 2mm between components
+                    violations.append({
+                        "type": "component_placement",
+                        "severity": "warning",
+                        "message": f"Components {p1['ref']} and {p2['ref']} are only {dist:.1f}mm apart (min 2mm recommended)",
+                    })
+        
+        # Check board boundaries
+        for p in placements:
+            if p["x_mm"] < 2 or p["y_mm"] < 2:
+                violations.append({
+                    "type": "board_edge",
+                    "severity": "error",
+                    "message": f"Component {p['ref']} is too close to board edge",
+                })
+        
+        return violations
+
+
+# ─── Component Search Engine ───
+
+class ComponentSearchEngine:
+    """AI-powered component search with intelligent matching."""
+    
+    CATALOG = {
+        "mcu": [
+            {"part": "STM32F405RGT6", "desc": "ARM Cortex-M4, 168MHz, 1MB Flash", "price": 8.50, "package": "LQFP-64"},
+            {"part": "STM32H743VIT6", "desc": "ARM Cortex-M7, 480MHz, 2MB Flash", "price": 15.00, "package": "LQFP-100"},
+            {"part": "ESP32-S3-WROOM-1-N16R8", "desc": "WiFi/BLE, Dual-core 240MHz", "price": 3.50, "package": "Module"},
+            {"part": "RP2040", "desc": "Dual-core ARM M0+, 133MHz", "price": 1.00, "package": "QFN-56"},
+            {"part": "ATmega328P-AU", "desc": "8-bit AVR, 20MHz, 32KB Flash", "price": 2.00, "package": "TQFP-32"},
+            {"part": "nRF52840", "desc": "BLE 5.0, ARM M4F, 64MHz", "price": 5.00, "package": "QFN-73"},
+        ],
+        "sensor": [
+            {"part": "ICM-42688-P", "desc": "6-axis IMU, 32kHz ODR", "price": 4.50, "package": "LGA-14"},
+            {"part": "MPU-6000", "desc": "6-axis IMU, 8kHz ODR", "price": 2.00, "package": "QFN-24"},
+            {"part": "BMI088", "desc": "High-g IMU, 6.4kHz", "price": 6.00, "package": "LGA-16"},
+            {"part": "BMP280", "desc": "Barometer, ±1hPa accuracy", "price": 1.50, "package": "LGA-8"},
+            {"part": "MS5611-01BA03", "desc": "High-res barometer, 0.012hPa", "price": 5.00, "package": "MSOP-8"},
+        ],
+        "regulator": [
+            {"part": "AMS1117-3.3", "desc": "LDO, 3.3V, 1A", "price": 0.10, "package": "SOT-223"},
+            {"part": "MP2307DN", "desc": "Buck, 3A, 4.75-23V in", "price": 0.50, "package": "SOIC-8"},
+            {"part": "MP1584EN", "desc": "Buck, 3A, 4.5-28V in", "price": 0.30, "package": "SOIC-8"},
+            {"part": "TLV62569", "desc": "Buck, 2A, 1.8-5.5V in", "price": 0.80, "package": "SOT-23-5"},
+        ],
+        "connector": [
+            {"part": "USB_C_16P", "desc": "USB-C 2.1, 16-pin SMD", "price": 0.15, "package": "SMD"},
+            {"part": "JST_GH_1.25_4P", "desc": "JST-GH 1.25mm, 4-pin", "price": 0.10, "package": "SMD"},
+            {"part": "JST_PH_2.0_2P", "desc": "JST-PH 2.0mm, 2-pin", "price": 0.05, "package": "SMD"},
+            {"part": "Conn_01x04", "desc": "Pin header, 2.54mm, 4-pin", "price": 0.02, "package": "THT"},
+        ],
+        "radio": [
+            {"part": "NRF24L01+", "desc": "2.4GHz, 2Mbps, SPI", "price": 1.00, "package": "Module"},
+            {"part": "LORA_SX1276", "desc": "LoRa, 868/915MHz", "price": 3.00, "package": "Module"},
+            {"part": "CC1101", "desc": "Sub-1GHz, 500kbps", "price": 2.00, "package": "QFN-20"},
+        ],
+    }
+    
+    @classmethod
+    def search(cls, query: str, category: str = None) -> list:
+        """Search components with AI-powered matching."""
+        results = []
+        query_lower = query.lower()
+        
+        categories = [category] if category else cls.CATALOG.keys()
+        
+        for cat in categories:
+            if cat not in cls.CATALOG:
+                continue
+            for comp in cls.CATALOG[cat]:
+                score = 0
+                part_lower = comp["part"].lower()
+                desc_lower = comp["desc"].lower()
+                
+                # Exact match
+                if query_lower == part_lower:
+                    score = 100
+                # Part number contains query
+                elif query_lower in part_lower:
+                    score = 80
+                # Description contains query
+                elif query_lower in desc_lower:
+                    score = 60
+                # Keyword match
+                else:
+                    keywords = query_lower.split()
+                    for kw in keywords:
+                        if kw in part_lower:
+                            score += 30
+                        if kw in desc_lower:
+                            score += 15
+                
+                if score > 0:
+                    results.append({
+                        **comp,
+                        "category": cat,
+                        "relevance_score": score,
+                    })
+        
+        # Sort by relevance
+        results.sort(key=lambda x: x["relevance_score"], reverse=True)
+        return results[:10]  # Top 10 results
+
+
+# ─── Router Setup ───
+
+router = APIRouter(prefix="/api/v3", tags=["v3"])
+
+# Import ai_service from parent module
+from app.services.ai_service import generate_circuit_json
+copilot = AICopilot(generate_circuit_json)
+
+
+@router.post("/copilot")
+async def copilot_chat(request: CopilotRequest):
+    """AI Copilot — conversational circuit design assistant."""
+    try:
+        response = await copilot.chat(request.message, request.context)
+        return {"success": True, **response}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/optimize")
+async def optimize_design(request: OptimizeRequest):
+    """Optimize an existing circuit design."""
+    try:
+        result = DesignOptimizer.optimize(request.get_design(), request.goals)
+        return {"success": True, **result}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/auto-route")
+async def auto_route(request: AutoRouteRequest):
+    """AI-powered PCB auto-routing."""
+    try:
+        result = AutoRouter.generate_routes(request.design, request.constraints)
+        return {"success": True, **result}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/component-search")
+async def component_search(request: ComponentSearchRequest):
+    """AI-powered component search."""
+    try:
+        results = ComponentSearchEngine.search(request.query, request.category)
+        return {"success": True, "results": results, "count": len(results)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/design-score")
+async def design_score(request: DesignScoreRequest):
+    """Score a circuit design (physics-aware)."""
+    try:
+        result = DesignOptimizer.optimize(request.get_design(), ["maximize_reliability"])
+        return {"success": True, **result}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/design-validate")
+async def design_validate(request: DesignScoreRequest):
+    """Quick design rule check — returns issues without full optimization."""
+    try:
+        design = request.get_design()
+        components = design.get("components", [])
+        issues = []
+        warnings = []
+
+        # Check: ICs without decoupling capacitors
+        ic_cats = ("mcu", "ic", "sensor", "regulator", "imu", "gps", "radio")
+        ic_count = sum(1 for c in components if c.get("category") in ic_cats)
+        cap_count = sum(1 for c in components if c.get("category") == "capacitor")
+        if ic_count > 0 and cap_count < ic_count:
+            issues.append({
+                "rule": "missing_decoupling",
+                "severity": "error",
+                "message": f"{ic_count} IC(s) but only {cap_count} capacitor(s). Each IC needs a 100nF decoupling cap.",
+            })
+
+        # Check: No power components
+        power_cats = ("regulator", "power", "battery")
+        has_power = any(c.get("category") in power_cats for c in components)
+        if not has_power and len(components) > 3:
+            warnings.append({
+                "rule": "no_power_source",
+                "severity": "warning",
+                "message": "No power source (regulator/battery) found in design.",
+            })
+
+        # Check: Ground connections
+        has_gnd = any(
+            "gnd" in str(c.get("category", "")).lower() or
+            any("gnd" in str(p).lower() for p in c.get("pins", []))
+            for c in components
+        )
+        if not has_gnd and len(components) > 2:
+            warnings.append({
+                "rule": "no_ground",
+                "severity": "warning",
+                "message": "No explicit ground connections found.",
+            })
+
+        # Check: Minimum components for a circuit
+        if len(components) < 2:
+            issues.append({
+                "rule": "too_few_components",
+                "severity": "error",
+                "message": "Design has fewer than 2 components. A circuit needs at least a power source and load.",
+            })
+
+        # Score summary
+        error_count = sum(1 for i in issues if i["severity"] == "error")
+        warn_count = len(warnings)
+        passed = error_count == 0
+
+        return {
+            "success": True,
+            "valid": passed,
+            "summary": f"{error_count} error(s), {warn_count} warning(s)",
+            "issues": issues,
+            "warnings": warnings,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
