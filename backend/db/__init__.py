@@ -111,7 +111,122 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_bom_project ON bom(project_id);
         CREATE INDEX IF NOT EXISTS idx_erc_project ON erc_results(project_id);
         CREATE INDEX IF NOT EXISTS idx_designs_project ON designs(project_id);
+        
+        -- Project templates
+        CREATE TABLE IF NOT EXISTS project_templates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            name_bn TEXT,
+            category TEXT NOT NULL,
+            description TEXT,
+            description_bn TEXT,
+            keywords TEXT,
+            recommended_components TEXT,
+            typical_connections TEXT,
+            complexity TEXT DEFAULT 'medium',
+            estimated_time_sec INTEGER DEFAULT 30,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
     """)
+    conn.commit()
+    
+    # Seed templates
+    init_project_templates()
+
+
+# ─── Project Templates ───
+COMPONENTS_TEMPLATES = [
+    {
+        "name": "Drone Flight Controller", "name_bn": "ড্রোন ফ্লাইট কন্ট্রোলার", "category": "drone",
+        "description": "Multi-rotor drone flight controller with IMU, GPS, barometer, ESCs",
+        "description_bn": "মাল্টি-রোটর ড্রোনের জন্য ফ্লাইট কন্ট্রোলার — IMU, GPS, ব্যারোমিটার, ESC সহ",
+        "keywords": "drone,flight controller,quadcopter,ড্রোন,উড়ন্ত,ফ্লাইট",
+        "recommended_components": json.dumps(["STM32F405RGT6", "ICM-42688-P", "BMP280", "NEO-M8N", "AMS1117-3.3", "CL10B104KB8NNNC", "ABM3B-8.000MHZ", "BLHeli_32_4in1", "JST_GH_1.25_4P", "USB_C_16P", "NRF24L01+", "KT-0603G"]),
+        "typical_connections": json.dumps(["SPI", "I2C", "UART", "PWM", "Power", "Ground"]),
+        "complexity": "high", "estimated_time_sec": 45
+    },
+    {
+        "name": "IoT Weather Station", "name_bn": "আইওটি আবহাওয়া স্টেশন", "category": "iot",
+        "description": "ESP32-based weather station with temperature, humidity, pressure, OLED display",
+        "description_bn": "ESP32 ভিত্তিক আবহাওয়া স্টেশন — তাপমাত্রা, আর্দ্রতা, চাপ, OLED ডিসপ্লে সহ",
+        "keywords": "iot,weather,temperature,humidity,sensor,আইওটি,সেন্সর,আবহাওয়া",
+        "recommended_components": json.dumps(["ESP32-S3-WROOM-1-N16R8", "BMP280", "INA219", "CL10B104KB8NNNC", "RC0603FR-0710KL", "USB_C_16P", "JST_GH_1.25_4P", "KT-0603G"]),
+        "typical_connections": json.dumps(["I2C", "SPI", "Power", "Ground", "WiFi"]),
+        "complexity": "medium", "estimated_time_sec": 30
+    },
+    {
+        "name": "Robot Arm Controller", "name_bn": "রোবট আর্ম কন্ট্রোলার", "category": "robot",
+        "description": "4-DOF robot arm with STM32, servo motors, gripper, limit switches",
+        "description_bn": "4-DOF রোবট আর্ম — STM32, সার্ভো মোটর, গ্রিপার, লিমিট সুইচ সহ",
+        "keywords": "robot,arm,servo,gripper,রোবট,আর্ম,সার্ভো",
+        "recommended_components": json.dumps(["STM32F405RGT6", "DRV8833", "AMS1117-3.3", "CL10B104KB8NNNC", "RC0603FR-0710KL", "Conn_01x02", "KT-0603G"]),
+        "typical_connections": json.dumps(["PWM", "GPIO", "Power", "Ground", "I2C"]),
+        "complexity": "high", "estimated_time_sec": 40
+    },
+    {
+        "name": "LED Matrix Display", "name_bn": "LED ম্যাট্রিক্স ডিসপ্লে", "category": "display",
+        "description": "ESP32 16x16 WS2812B LED matrix with WiFi control",
+        "description_bn": "ESP32 দিয়ে 16x16 WS2812B LED ম্যাট্রিক্স — WiFi কন্ট্রোল সহ",
+        "keywords": "led,matrix,display,neopixel,ws2812,লাইট,ডিসপ্লে",
+        "recommended_components": json.dumps(["ESP32-S3-WROOM-1-N16R8", "CL10B104KB8NNNC", "RC0603FR-0710KL", "USB_C_16P", "Conn_01x02"]),
+        "typical_connections": json.dumps(["Power", "Ground", "GPIO", "Data"]),
+        "complexity": "medium", "estimated_time_sec": 25
+    },
+    {
+        "name": "Power Supply Unit", "name_bn": "পাওয়ার সাপ্লাই ইউনিট", "category": "power",
+        "description": "Adjustable power supply 1.25-30V, 3A with display",
+        "description_bn": "অ্যাডজাস্টেবল পাওয়ার সাপ্লাই 1.25-30V, 3A — ডিসপ্লে সহ",
+        "keywords": "power,supply,battery,charger,পাওয়ার,ব্যাটারি,চার্জ",
+        "recommended_components": json.dumps(["MP1584EN", "AMS1117-3.3", "CL10B104KB8NNNC", "CL05B104KO5NNNC", "RC0603FR-0710KL", "Conn_01x02", "USB_C_16P"]),
+        "typical_connections": json.dumps(["Power", "Ground", "I2C", "Protection"]),
+        "complexity": "medium", "estimated_time_sec": 35
+    },
+    {
+        "name": "WiFi Smart Switch", "name_bn": "ওয়াইফাই স্মার্ট সুইচ", "category": "wifi",
+        "description": "ESP32 WiFi-controlled relay switch for home automation",
+        "description_bn": "ESP32 ওয়াইফাই-কন্ট্রোলড রিলে সুইচ — হোম অটোমেশনের জন্য",
+        "keywords": "wifi,switch,relay,home automation,ওয়াইফাই,সুইচ,রিলে",
+        "recommended_components": json.dumps(["ESP32-S3-WROOM-1-N16R8", "AMS1117-3.3", "CL10B104KB8NNNC", "IRLZ44N", "1N5819", "USB_C_16P", "Conn_01x02"]),
+        "typical_connections": json.dumps(["Power", "Ground", "GPIO", "WiFi"]),
+        "complexity": "easy", "estimated_time_sec": 20
+    },
+]
+
+
+def init_project_templates():
+    """Initialize project templates table."""
+    conn = get_db()
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS project_templates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            name_bn TEXT,
+            category TEXT NOT NULL,
+            description TEXT,
+            description_bn TEXT,
+            keywords TEXT,
+            recommended_components TEXT,
+            typical_connections TEXT,
+            complexity TEXT DEFAULT 'medium',
+            estimated_time_sec INTEGER DEFAULT 30,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
+    for tmpl in COMPONENTS_TEMPLATES:
+        try:
+            conn.execute("""
+                INSERT OR IGNORE INTO project_templates 
+                (name, name_bn, category, description, description_bn, keywords, 
+                 recommended_components, typical_connections, complexity, estimated_time_sec)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                tmpl["name"], tmpl["name_bn"], tmpl["category"],
+                tmpl["description"], tmpl["description_bn"], tmpl["keywords"],
+                tmpl["recommended_components"], tmpl["typical_connections"],
+                tmpl["complexity"], tmpl["estimated_time_sec"]
+            ))
+        except Exception:
+            pass
     conn.commit()
 
 
@@ -195,12 +310,17 @@ def list_projects(limit=20, offset=0):
     rows = conn.execute("SELECT * FROM projects ORDER BY created_at DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
     return [dict(r) for r in rows]
 
+_PROJECT_COLUMNS = frozenset({"name", "prompt", "description", "status", "category", "mcu"})
+
 def update_project(project_id, **kwargs):
     conn = get_db()
     if not kwargs:
         return
-    sets = ", ".join(f"{k}=?" for k in kwargs)
-    vals = list(kwargs.values()) + [project_id]
+    safe_keys = [k for k in kwargs if k in _PROJECT_COLUMNS]
+    if not safe_keys:
+        return
+    sets = ", ".join(f"{k}=?" for k in safe_keys)
+    vals = [kwargs[k] for k in safe_keys] + [project_id]
     conn.execute(f"UPDATE projects SET {sets}, updated_at=CURRENT_TIMESTAMP WHERE id=?", vals)
     conn.commit()
 

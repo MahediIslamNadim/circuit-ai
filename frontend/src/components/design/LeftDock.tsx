@@ -1,5 +1,4 @@
 // Circuit AI — KiCad-style left dock: project header + quick actions + the design tree.
-// (The old feature-launcher sidebar's items now live in the top MenuBar.)
 
 import React from 'react';
 import { c, FONT_SANS } from '../../theme';
@@ -21,7 +20,7 @@ const QUICK: { icon: string; title: string; action: string }[] = [
   { icon: '🔍', title: 'Fetch / add part', action: 'fetch' },
 ];
 
-export default function LeftDock({ doc, activeTab, selectedId, onSelectRef, onAction }: LeftDockProps) {
+function LeftDockInner({ doc, activeTab, selectedId, onSelectRef, onAction }: LeftDockProps) {
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', background: c.dockBg, fontFamily: FONT_SANS }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '7px 8px', borderBottom: `1px solid ${c.border}`, flexShrink: 0 }}>
@@ -37,3 +36,6 @@ export default function LeftDock({ doc, activeTab, selectedId, onSelectRef, onAc
     </div>
   );
 }
+
+const LeftDock = React.memo(LeftDockInner);
+export default LeftDock;

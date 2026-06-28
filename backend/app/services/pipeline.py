@@ -30,6 +30,11 @@ class PipelineResult:
     circuit_json: dict = field(default_factory=dict)
     svg_schematic: str = ""
     title: str = ""
+    # Flux AI intelligence layer outputs
+    ai_analysis: Optional[dict] = None
+    circuit_reasoning: Optional[dict] = None
+    erc_drc_report: Optional[dict] = None
+    bom_intelligence: Optional[dict] = None
 
 
 class IntentExtractor:
@@ -1051,11 +1056,31 @@ class BOMGenerator:
 
 
 class ManufacturingPackage:
-    """Generate manufacturing output specification."""
+    """Generate manufacturing output specification with real CPL/assembly data."""
 
     @classmethod
-    def generate(cls, pcb: dict, bom: list) -> dict:
-        """Generate manufacturing package."""
+    def generate(cls, pcb: dict, bom: list, components: Optional[list] = None) -> dict:
+        """Generate manufacturing package with CPL and assembly BOM."""
+        from app.services.manufacturing import generate_cpl, generate_assembly_bom, estimate_bom_cost
+
+        comps = components or []
+        # Build positions dict from PCB data
+        positions: dict[str, tuple[float, float, float, float]] = {}
+        for item in bom:
+            ref = item.get("ref", "")
+            if ref:
+                # Estimate position from grid layout
+                idx = len(positions)
+                col = idx % 4
+                row = idx // 4
+                positions[ref] = (20 + col * 22, 40 - row * 18, 8, 6)
+
+        cost = estimate_bom_cost(comps)
+        cpl_jlcpcb = generate_cpl(comps, positions, "jlcpcb")
+        cpl_pcbway = generate_cpl(comps, positions, "pcbway")
+        assy_bom_jlcpcb = generate_assembly_bom(comps, "jlcpcb")
+        assy_bom_pcbway = generate_assembly_bom(comps, "pcbway")
+
         return {
             "gerber_version": "RS-274X",
             "drill_format": "Excellon",
@@ -1070,6 +1095,11 @@ class ManufacturingPackage:
             "silkscreen": "both_sides",
             "surface_finish": "HASL",
             "export_formats": ["JLCPCB", "PCBWay", "SeeedStudio"],
+            "cpl_jlcpcb": cpl_jlcpcb,
+            "cpl_pcbway": cpl_pcbway,
+            "assy_bom_jlcpcb": assy_bom_jlcpcb,
+            "assy_bom_pcbway": assy_bom_pcbway,
+            "cost_estimate": cost,
         }
 
 
@@ -1142,7 +1172,7 @@ async def run_pipeline(prompt: str, project_id: Optional[int] = None) -> Pipelin
         result.block_diagram = block_diagram
 
         # Manufacturing
-        manufacturing = ManufacturingPackage.generate(pcb, bom)
+        manufacturing = ManufacturingPackage.generate(pcb, bom, components)
         result.manufacturing = manufacturing
 
         # Generate Circuit JSON and SVG schematic

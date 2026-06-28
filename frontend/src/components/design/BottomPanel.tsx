@@ -1,5 +1,6 @@
 import React from 'react';
 import { c, FONT_MONO } from '../../theme';
+import { refPrefix } from './doc';
 
 interface BottomPanelProps {
   bottomTab: string;
@@ -14,10 +15,7 @@ const TABS = [
   { id: 'bom', label: '📦 BOM' },
 ];
 
-const REF_PREFIX: Record<string, string> = {
-  led: 'D', diode: 'D', mosfet: 'Q', capacitor: 'C', resistor: 'R',
-  crystal: 'Y', connector: 'J', buzzer: 'LS',
-};
+
 
 export default function BottomPanel({ bottomTab, setBottomTab, result }: BottomPanelProps) {
   return (
@@ -125,7 +123,7 @@ function BOMTab({ result }: { result: any }) {
   const refByPart: Record<string, string> = {};
   const cnt: Record<string, number> = {};
   comps.forEach((cp) => {
-    const pfx = REF_PREFIX[(cp.category || 'other')] || 'U';
+    const pfx = refPrefix(cp.category || 'other');
     cnt[pfx] = (cnt[pfx] || 0) + 1;
     const pn = cp.part_number || cp.part;
     if (pn && !(pn in refByPart)) refByPart[pn] = `${pfx}${cnt[pfx]}`;
@@ -135,7 +133,7 @@ function BOMTab({ result }: { result: any }) {
     const pn = item.part_number;
     if (pn && refByPart[pn]) return refByPart[pn];
     const cat = item.category || 'other';
-    const pfx = REF_PREFIX[cat] || 'U';
+    const pfx = refPrefix(cat);
     bomCnt[pfx] = (bomCnt[pfx] || 0) + 1;
     return `${pfx}${bomCnt[pfx]}`;
   };

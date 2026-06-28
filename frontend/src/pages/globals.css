@@ -1,3 +1,23 @@
+:root {
+  --bg: #06080d;
+  --bg2: #0a0e17;
+  --bg3: #0d1220;
+  --border: rgba(26,34,54,0.8);
+  --border2: rgba(56,72,100,0.3);
+  --text: #e8ecf1;
+  --text2: #b0bdd0;
+  --textMuted: #7a8ba3;
+  --textDim: #4a5a6e;
+  --cyan: #00d2ff;
+  --cyanGlow: rgba(0,210,255,0.12);
+  --blue: #3b82f6;
+  --green: #00d2a0;
+  --red: #ff4757;
+  --orange: #ffa502;
+  --purple: #a855f7;
+  --accent: #6c5ce7;
+}
+
 * {
   box-sizing: border-box;
   margin: 0;

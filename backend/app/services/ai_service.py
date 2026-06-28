@@ -231,29 +231,36 @@ def enrich_prompt(prompt: str) -> str:
     return prompt
 
 
-async def _call_llm_with_retry(messages: list[dict], max_retries: int = 2) -> str:
+async def call_llm_with_retry(
+    messages: list[dict],
+    max_retries: int = 2,
+    timeout: float = 45.0,
+    **kwargs,
+) -> str:
     """Call the LLM with exponential backoff retry logic.
 
+    Kwargs override defaults sent to `client.chat.completions.create`.
     Returns the raw response content string.
     Raises RuntimeError if all retries are exhausted.
     """
+    opts = {
+        "model": MODEL,
+        "messages": messages,
+        "temperature": 0.2,
+        **kwargs,
+    }
     last_error: Exception | None = None
     for attempt in range(max_retries + 1):
         try:
             response = await asyncio.wait_for(
-                client.chat.completions.create(
-                    model=MODEL,
-                    messages=messages,
-                    response_format={"type": "json_object"},
-                    temperature=0.2,
-                ),
-                timeout=45.0,
+                client.chat.completions.create(**opts),
+                timeout=timeout,
             )
             return response.choices[0].message.content
         except asyncio.TimeoutError as e:
             last_error = e
             if attempt < max_retries:
-                wait = 2 ** attempt  # 1s, 2s
+                wait = 2 ** attempt
                 print(f"[AI_SERVICE] LLM timeout (attempt {attempt+1}/{max_retries+1}), retrying in {wait}s...")
                 await asyncio.sleep(wait)
         except Exception as e:
@@ -272,7 +279,7 @@ async def generate_circuit_json(prompt: str) -> CircuitJSON:
     enriched = enrich_prompt(prompt)
     print(f"[AI_SERVICE] Prompt enriched: {len(prompt)} → {len(enriched)} chars")
 
-    raw = await _call_llm_with_retry(
+    raw = await call_llm_with_retry(
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": enriched},

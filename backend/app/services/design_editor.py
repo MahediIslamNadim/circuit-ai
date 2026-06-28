@@ -161,19 +161,15 @@ async def llm_edit(instruction: str, components: list, connections: list, intent
     }
     user = (f"Current circuit:\n{json.dumps(current, ensure_ascii=False)}\n\n"
             f"Change request: {instruction}\n\nReturn the full updated circuit JSON.")
+    from app.services.ai_service import call_llm_with_retry
     try:
-        resp = await asyncio.wait_for(
-            client.chat.completions.create(
-                model=MODEL,
-                messages=[{"role": "system", "content": _LLM_EDIT_SYSTEM},
-                          {"role": "user", "content": user}],
-                response_format={"type": "json_object"},
-                temperature=0.2,
-            ),
+        raw = await call_llm_with_retry(
+            messages=[{"role": "system", "content": _LLM_EDIT_SYSTEM},
+                      {"role": "user", "content": user}],
             timeout=float(os.getenv("LLM_PIPELINE_TIMEOUT", "45")),
         )
-        data = json.loads(resp.choices[0].message.content)
-    except Exception as e:
+        data = json.loads(raw)
+    except (RuntimeError, json.JSONDecodeError, Exception) as e:
         print(f"[REFINE] LLM edit failed: {e}")
         return None
 
@@ -219,7 +215,7 @@ async def answer_question(question: str, components: list, connections: list,
                           intent: dict, history: list) -> Optional[str]:
     """Answer a question about the current design (Ask mode). Returns markdown text or None."""
     try:
-        from app.services.ai_service import client, MODEL
+        from app.services.ai_service import call_llm_with_retry
     except Exception:
         return None
 
@@ -248,12 +244,13 @@ async def answer_question(question: str, components: list, connections: list,
     msgs.append({"role": "user", "content": f"{ctx_str}Question: {question}"})
 
     try:
-        resp = await asyncio.wait_for(
-            client.chat.completions.create(model=MODEL, messages=msgs, temperature=0.3),
+        raw = await call_llm_with_retry(
+            messages=msgs,
+            temperature=0.3,
             timeout=float(os.getenv("LLM_PIPELINE_TIMEOUT", "45")),
         )
-        return (resp.choices[0].message.content or "").strip() or None
-    except Exception as e:
+        return raw.strip() or None
+    except (RuntimeError, Exception) as e:
         print(f"[ASK] failed: {e}")
         return None
 
@@ -281,7 +278,7 @@ def assemble_design(components: list, intent: dict, prompt: str = "",
     bom = BOMGenerator.generate(components)
 
     block = BlockDiagramGenerator.generate(system_design, components)
-    manufacturing = ManufacturingPackage.generate(pcb, bom)
+    manufacturing = ManufacturingPackage.generate(pcb, bom, components)
 
     circuit_json: dict = {}
     try:

@@ -1,5 +1,4 @@
 // Circuit AI — KiCad-style hierarchy / objects tree built from the editable doc.
-// Click a part to select + centre it on the active canvas (via onSelectRef).
 
 import React, { useMemo, useState } from 'react';
 import { c, FONT_MONO, FONT_SANS } from '../../theme';
@@ -13,7 +12,7 @@ interface DesignTreeProps {
   onSelectRef: (id: string) => void;
 }
 
-export default function DesignTree({ doc, activeTab, selectedId, onSelectRef }: DesignTreeProps) {
+function DesignTreeInner({ doc, activeTab, selectedId, onSelectRef }: DesignTreeProps) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const isPcb = activeTab === 'pcb';
 
@@ -82,3 +81,6 @@ export default function DesignTree({ doc, activeTab, selectedId, onSelectRef }: 
     </div>
   );
 }
+
+const DesignTree = React.memo(DesignTreeInner);
+export default DesignTree;

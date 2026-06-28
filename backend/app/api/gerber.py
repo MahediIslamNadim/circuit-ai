@@ -40,9 +40,9 @@ async def generate_gerber_endpoint(request: GerberRequest):
 
         return {
             "success": True,
-            "gerber_content": gerber["gerber_content"],
+            "layers": gerber["layers"],
             "drill_content": drill["drill_content"],
-            "gerber_filename": gerber["filename"],
+            "filename_base": gerber["filename_base"],
             "drill_filename": drill["filename"],
             "error": None,
         }
@@ -75,8 +75,11 @@ async def download_gerber_endpoint(request: GerberRequest):
 
         # Build ZIP in memory
         zip_buffer = io.BytesIO()
+        base = gerber["filename_base"]
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(gerber["filename"], gerber["gerber_content"])
+            for layer_name, content in gerber["layers"].items():
+                ext = {"F.Cu": ".gbr", "F.Mask": ".gbs", "F.SilkS": ".gto", "Edge.Cuts": ".gko"}.get(layer_name, ".gbr")
+                zf.writestr(f"{base}_{layer_name.replace('.','_')}{ext}", content)
             zf.writestr(drill["filename"], drill["drill_content"])
         zip_buffer.seek(0)
 
@@ -84,7 +87,7 @@ async def download_gerber_endpoint(request: GerberRequest):
             zip_buffer,
             media_type="application/zip",
             headers={
-                "Content-Disposition": f'attachment; filename="{gerber["filename"].replace(".gbr", "")}_gerber.zip"'
+                "Content-Disposition": f'attachment; filename="{base}_gerber.zip"'
             },
         )
     except HTTPException:

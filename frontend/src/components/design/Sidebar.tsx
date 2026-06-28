@@ -19,6 +19,10 @@ const SECTIONS: { id: string; title: string; items: Item[] }[] = [
     { icon: '📐', label: 'Schematic', action: 'tab:schematic' },
     { icon: '🔲', label: 'PCB Layout', action: 'tab:pcb' },
     { icon: '📦', label: '3D Preview', action: 'tab:pcb3d' },
+    { icon: '⚡', label: 'Wiring', action: 'tab:wiring' },
+    { icon: '📈', label: 'Simulation', action: 'tab:sim' },
+    { icon: '💻', label: 'Firmware', action: 'tab:firmware' },
+    { icon: '🧪', label: 'HIL Test', action: 'tab:hil' },
     { icon: '📋', label: 'BOM', action: 'tab:bom' },
   ]},
   { id: 'library', title: 'Library', items: [

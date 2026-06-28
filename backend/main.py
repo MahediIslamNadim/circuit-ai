@@ -5,6 +5,13 @@ import json
 import time
 import asyncio
 import traceback
+
+# Load .env FIRST before any other imports — explicit setenv for production reliability
+from dotenv import dotenv_values
+_env_vals = dotenv_values(".env")
+for _k, _v in _env_vals.items():
+    if _v and not _k.startswith("#"):
+        os.environ[_k.strip()] = _v.strip()
 from typing import Optional, List
 from contextlib import asynccontextmanager
 from collections import defaultdict
@@ -17,7 +24,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from db import (
-    init_db, seed_components, get_db,
+    init_db, seed_components, get_db, init_project_templates,
     create_project, get_project, list_projects, update_project, delete_project,
     get_bom, get_bom_total, get_erc_issues, get_netlist, get_firmware, get_designs,
     save_design, add_bom_item, add_erc_issue, save_firmware,
@@ -72,11 +79,29 @@ cache = SimpleCache(ttl=300)
 
 
 # ─── Lifespan ───
+from app.services.monitoring import init_monitoring
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Validate JWT secret
+    _jwt_secret = os.environ.get("JWT_SECRET", "")
+    _default = "circuit-ai-secret-key-change-in-production"
+    if not _jwt_secret or _jwt_secret == _default:
+        import secrets as _sec
+        print(
+            "[SECURITY] JWT_SECRET not set or using default! "
+            "Generate a strong secret:\n"
+            f"  JWT_SECRET={_sec.token_hex(32)}"
+        )
+
     print("[APP] Initializing database...")
     init_db()
     seed_components()
+    init_project_templates()
+    try:
+        init_monitoring(app)
+    except Exception as e:
+        print(f"[APP] Monitoring init skipped: {e}")
     print("[APP] Circuit AI 2.0 ready!")
     yield
     print("[APP] Shutting down...")
@@ -286,7 +311,31 @@ async def fetch_components_batch(request: FetchManyRequest, req: Request):
     return {"success": True, "components": results, "count": len(results)}
 
 
-# ─── Projects ───
+# ─── Smart Component Resolution (cache → AI → online → alternative) ───
+@app.get("/api/v2/components/{part_number}/resolve")
+async def resolve_component_endpoint(part_number: str, req: Request):
+    """Full resolution chain: cache → AI → Octopart/LCSC → local alternative.
+
+    Returns the best available component data with resolution method and alternatives.
+    """
+    ok, retry_after = rate_limiter.check(req.client.host if req.client else "unknown")
+    if not ok:
+        return JSONResponse(
+            status_code=429,
+            content={"success": False, "detail": f"Rate limit exceeded. Retry after {retry_after}s."},
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    from app.services.component_fetcher import resolve_component
+
+    try:
+        data = await resolve_component(part_number)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    if data.get("component", {}).get("source") in ("ai", "online"):
+        cache.invalidate("components:")
+    return {"success": True, **data}
 class CreateProjectRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     description: Optional[str] = ""
@@ -507,6 +556,52 @@ async def generate_v2(request: GenerateRequest, req: Request):
         except Exception as e:
             circuit_result.warnings.append(f"DB warning: {e}")
 
+    # Run AI analysis on the generated circuit
+    ai_analysis = None
+    circuit_reasoning = None
+    erc_drc_report = None
+    bom_intelligence = None
+
+    try:
+        from app.services.ai_engineer import analyze_and_enhance
+        ai_analysis = analyze_and_enhance(
+            request.prompt,
+            circuit_result.components,
+            circuit_result.connection_graph,
+        )
+    except Exception as e:
+        circuit_result.warnings.append(f"AI analysis skipped: {e}")
+
+    try:
+        from app.services.circuit_reasoning import enhance_with_circuit_reasoning
+        circuit_reasoning = enhance_with_circuit_reasoning(
+            request.prompt,
+            circuit_result.components,
+            circuit_result.connection_graph,
+        )
+    except Exception as e:
+        circuit_result.warnings.append(f"Circuit reasoning skipped: {e}")
+
+    try:
+        from app.services.erc_drc import run_full_analysis
+        erc = run_full_analysis(circuit_result.components, circuit_result.connection_graph)
+        erc_drc_report = {
+            "overall_score": erc.overall_score,
+            "summary": erc.summary,
+            "erc_issues_count": len(erc.erc_issues),
+            "drc_issues_count": len(erc.drc_issues),
+            "signal_issues_count": len(erc.signal_issues),
+            "power_budget": erc.power_budget,
+        }
+    except Exception as e:
+        circuit_result.warnings.append(f"ERC/DRC analysis skipped: {e}")
+
+    try:
+        from app.services.bom_intelligence import bom_intelligence_report
+        bom_intelligence = bom_intelligence_report(circuit_result.components)
+    except Exception as e:
+        circuit_result.warnings.append(f"BOM intelligence skipped: {e}")
+
     cache.invalidate("project:")
     cache.invalidate("components:")
 
@@ -531,6 +626,10 @@ async def generate_v2(request: GenerateRequest, req: Request):
         "errors": circuit_result.errors,
         "warnings": circuit_result.warnings,
         "generation_time": elapsed,
+        "ai_analysis": ai_analysis,
+        "circuit_reasoning": circuit_reasoning,
+        "erc_drc_report": erc_drc_report,
+        "bom_intelligence": bom_intelligence,
     }
 
 
@@ -781,6 +880,202 @@ async def export_bom_csv(project_id: int):
     )
 
 
+# ─── Helper: extract rich components from project data ───
+
+def _extract_components(project_id: int) -> list[dict]:
+    """Try to get rich component data from circuit_json first, fall back to BOM table."""
+    designs = get_designs(project_id)
+    if designs:
+        cj_raw = designs[0].get("circuit_json")
+        if cj_raw:
+            try:
+                cj = json.loads(cj_raw) if isinstance(cj_raw, str) else cj_raw
+                comps = cj.get("components", [])
+                if comps and any(c.get("ref") for c in comps):
+                    return comps
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                pass
+
+    # Fall back to BOM table — assign synthetic refs
+    bom = get_bom(project_id) or []
+    result: list[dict] = []
+    for idx, item in enumerate(bom):
+        pn = item.get("part_number", "Unknown")
+        result.append({
+            "ref": f"U{idx + 1}",
+            "part_number": pn,
+            "category": item.get("category", ""),
+            "role": item.get("notes", ""),
+            "quantity": item.get("quantity", 1),
+            "value": item.get("notes", ""),
+            "footprint": "",
+        })
+    return result
+
+
+def _extract_connections(project_id: int) -> list[dict]:
+    """Get connections from netlist or circuit_json. Normalizes key names."""
+    raw_conns = []
+
+    designs = get_designs(project_id)
+    if designs:
+        cj_raw = designs[0].get("circuit_json")
+        if cj_raw:
+            try:
+                cj = json.loads(cj_raw) if isinstance(cj_raw, str) else cj_raw
+                raw_conns = cj.get("connections", []) or cj.get("connection_graph", [])
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                pass
+
+    if not raw_conns:
+        netlist_raw = get_netlist(project_id)
+        if netlist_raw:
+            try:
+                raw_conns = json.loads(netlist_raw) if isinstance(netlist_raw, str) else netlist_raw
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+    # Normalize to a canonical set of keys
+    result = []
+    for conn in raw_conns:
+        from_ref = conn.get("from_ref") or conn.get("from_component") or conn.get("from", "")
+        to_ref = conn.get("to_ref") or conn.get("to_component") or conn.get("to", "")
+        result.append({
+            "from": from_ref,
+            "from_ref": from_ref,
+            "from_component": from_ref,
+            "from_pin": conn.get("from_pin", ""),
+            "to": to_ref,
+            "to_ref": to_ref,
+            "to_component": to_ref,
+            "to_pin": conn.get("to_pin", ""),
+            "signal": conn.get("signal") or conn.get("net_name", ""),
+            "type": conn.get("type", "signal"),
+        })
+    return result
+
+
+def _build_cpl_positions(components: list) -> dict[str, tuple[float, float, float, float]]:
+    """Build position dict from component list using a grid layout."""
+    positions: dict[str, tuple[float, float, float, float]] = {}
+    for idx, comp in enumerate(components):
+        ref = comp.get("ref", comp.get("part_number", f"U{idx + 1}"))
+        col = idx % 4
+        row = idx // 4
+        positions[ref] = (20 + col * 22, 40 - row * 18, 8, 6)
+    return positions
+
+
+# ─── Manufacturing Export Endpoints ───
+
+@app.get("/api/v2/export/cpl")
+async def export_cpl(project_id: int, fmt: str = "jlcpcb"):
+    """Export Pick & Place (CPL) file for assembly."""
+    from app.services.manufacturing import generate_cpl
+
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    components = _extract_components(project_id)
+    if not components:
+        raise HTTPException(status_code=404, detail="No component data")
+
+    positions = _build_cpl_positions(components)
+    cpl = generate_cpl(components, positions, fmt=fmt)
+    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in project["name"])
+    return Response(
+        content=cpl,
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={safe_name}_cpl.csv"},
+    )
+
+
+@app.get("/api/v2/export/assembly_bom")
+async def export_assembly_bom(project_id: int, fmt: str = "jlcpcb"):
+    """Export assembly BOM in fab-house format."""
+    from app.services.manufacturing import generate_assembly_bom
+
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    components = _extract_components(project_id)
+    if not components:
+        raise HTTPException(status_code=404, detail="No component data")
+
+    assy = generate_assembly_bom(components, fmt=fmt)
+    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in project["name"])
+    return Response(
+        content=assy,
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={safe_name}_assy_bom.csv"},
+    )
+
+
+@app.get("/api/v2/export/bom_cost")
+async def export_bom_cost(project_id: int):
+    """Export BOM cost estimate as JSON."""
+    from app.services.manufacturing import estimate_bom_cost
+
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    components = _extract_components(project_id)
+    cost = estimate_bom_cost(components)
+    return {"success": True, **cost}
+
+
+@app.get("/api/v2/export/fab_presets")
+async def export_fab_presets():
+    """Return available fab design-rule presets."""
+    from app.services.manufacturing import FAB_PRESETS
+    return {"success": True, "presets": FAB_PRESETS}
+
+
+@app.get("/api/v2/export/manufacturing_zip")
+async def export_manufacturing_zip(project_id: int, fab: str = "jlcpcb"):
+    """Export complete manufacturing ZIP bundle (Gerber + Drill + CPL + Assy BOM + cost)."""
+    from app.services.manufacturing import generate_manufacturing_zip
+    from app.services.gerber_service import generate_gerber
+
+    project = get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    components = _extract_components(project_id)
+    connections = _extract_connections(project_id)
+
+    circuit_json = {"title": project["name"], "components": components, "connections": connections}
+    gerber = generate_gerber(circuit_json)
+    positions = _build_cpl_positions(components)
+    zip_bytes = generate_manufacturing_zip(
+        components=components,
+        connections=connections,
+        positions=positions,
+        title=project["name"],
+        fab=fab,
+        gerber_layers=gerber["layers"],
+        drill_content=gerber["drill"],
+    )
+
+    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in project["name"])
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename={safe_name}_manufacturing_{fab}.zip"},
+    )
+
+
+# ─── AI Copilot Endpoints ───
+from app.api.copilot import router as copilot_router
+app.include_router(copilot_router, prefix="/api")
+
+# ─── Auth Endpoints ───
+from app.api.auth import router as auth_router
+app.include_router(auth_router, prefix="/api")
+
 # ─── v3 Flux AI Alternative Endpoints ───
 from app.api.v3_flux import router as v3_router
 app.include_router(v3_router)
@@ -792,6 +1087,90 @@ app.include_router(v4_router)
 # ─── KiCad Export ───
 from app.api.kicad import router as kicad_router
 app.include_router(kicad_router, prefix="/api")
+
+from app.api.templates import router as templates_router
+app.include_router(templates_router, prefix="/api/v2")
+
+# ─── HarnessOS (task management, persistence) ───
+from app.api.harness import router as harness_router
+app.include_router(harness_router, prefix="/api/harness")
+
+# ─── V5 Robotics Studio ───
+from app.api.robotics import router as robotics_router
+app.include_router(robotics_router)
+
+# ─── Metrics Endpoint ───
+from app.services.monitoring import metrics
+
+
+@app.get("/api/v2/metrics")
+async def get_metrics():
+    """Return in-memory request metrics (counts, latencies, error rates)."""
+    return {"success": True, "metrics": metrics.snapshot()}
+
+# ─── Async Task Endpoints (Celery) ───
+@app.post("/api/v2/tasks/generate")
+async def task_generate(request: GenerateRequest):
+    """Submit a circuit generation task and return a task ID for polling."""
+    from app.services.tasks import generate_circuit
+    from app.services.celery_app import celery_app
+    try:
+        task = generate_circuit.delay(request.prompt)
+        return {
+            "success": True,
+            "task_id": task.id,
+            "status": "PENDING",
+            "status_url": f"/api/v2/tasks/{task.id}",
+        }
+    except Exception as e:
+        # Celery/Redis unavailable — run synchronously
+        from app.services.tasks import _run_pipeline_sync
+        result = _run_pipeline_sync(request.prompt)
+        return {
+            "success": result.get("success", False),
+            "async": False,
+            **result,
+        }
+
+
+@app.get("/api/v2/tasks/{task_id}")
+async def get_task_status(task_id: str):
+    """Poll a task's status and result."""
+    from app.services.tasks import get_fallback_result
+    from app.services.celery_app import celery_app
+
+    # Try Celery backend first
+    try:
+        async_result = celery_app.AsyncResult(task_id)
+        if async_result.state == "SUCCESS":
+            return {
+                "task_id": task_id,
+                "status": "SUCCESS",
+                "result": async_result.result.get("result") if isinstance(async_result.result, dict) else async_result.result,
+            }
+        elif async_result.state == "FAILURE":
+            return {
+                "task_id": task_id,
+                "status": "FAILURE",
+                "error": str(async_result.result) if async_result.result else "Unknown error",
+            }
+        elif async_result.state in ("PENDING", "PROGRESS"):
+            meta = async_result.info or {}
+            return {
+                "task_id": task_id,
+                "status": async_result.state,
+                "progress": meta.get("progress", 0),
+                "status_text": meta.get("status", ""),
+            }
+    except Exception:
+        pass
+
+    # Fallback: check in-memory store
+    fallback = get_fallback_result(task_id)
+    if fallback:
+        return fallback
+
+    raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
 
 # ─── Pipeline Info ───
 @app.get("/api/v2/pipeline-info")

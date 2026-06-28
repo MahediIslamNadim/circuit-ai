@@ -34,6 +34,46 @@ class TestCopilotEndpoint:
         res = client.post("/api/v3/copilot", json={})
         assert res.status_code == 422
 
+    def test_copilot_with_session_id(self, client):
+        """Should return session_id in response."""
+        with patch("app.api.v3_flux.copilot", new_callable=AsyncMock) as mock_copilot:
+            mock_copilot.chat.return_value = {
+                "message": "Here's how to choose an MCU.",
+                "session_id": "test123",
+            }
+            res = client.post("/api/v3/copilot", json={
+                "message": "Recommend an MCU",
+                "session_id": "test123",
+            })
+        assert res.status_code == 200
+        data = res.json()
+        assert data["success"] is True
+        assert "message" in data
+
+    def test_copilot_with_structured_response(self, client):
+        """Should handle structured responses with JSON action blocks."""
+        with patch("app.api.v3_flux.copilot", new_callable=AsyncMock) as mock_copilot:
+            mock_copilot.chat.return_value = {
+                "message": "Adding a decoupling capacitor.",
+                "structured": {
+                    "action": "add_component",
+                    "component": {
+                        "part_number": "CL10B104KB8NNNC",
+                        "category": "capacitor",
+                        "value": "100nF",
+                        "ref": "C4",
+                    },
+                    "reason": "Missing decoupling cap for U1"
+                },
+            }
+            res = client.post("/api/v3/copilot", json={
+                "message": "Add decoupling cap for the MCU",
+            })
+        assert res.status_code == 200
+        data = res.json()
+        assert data["structured"]["action"] == "add_component"
+        assert data["structured"]["component"]["part_number"] == "CL10B104KB8NNNC"
+
 
 class TestDesignScoreEndpoint:
     """Tests for POST /api/v3/design-score."""

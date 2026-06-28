@@ -36,7 +36,10 @@ export default function MenuBar({ onAction, canUndo, canRedo, docks }: MenuBarPr
     { id: 'view', label: 'View', items: [
       { label: 'Schematic Editor', action: 'tab:schematic' },
       { label: 'PCB Layout', action: 'tab:pcb' },
+      { label: 'Wiring Harness', action: 'tab:wiring' },
       { label: 'Circuit JSON', action: 'tab:json' },
+      { label: 'Firmware', action: 'tab:firmware' },
+      { label: 'HIL Test', action: 'tab:hil' },
       { label: 'Bill of Materials', action: 'tab:bom' },
       { sep: true },
       { label: 'Left Panel', action: 'toggle:left', check: docks.left },

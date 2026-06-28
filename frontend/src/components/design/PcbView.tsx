@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
 import { c, FONT_MONO } from '../../theme';
+import { refPrefix } from './doc';
 
 import type { SelInfo } from './Inspector';
 
@@ -51,12 +52,7 @@ const FALLBACK_STACK: Record<number, { name: string; type: string }[]> = {
   6: [{ name: 'F.Cu', type: 'signal' }, { name: 'In1.Cu', type: 'ground' }, { name: 'In2.Cu', type: 'signal' }, { name: 'In3.Cu', type: 'power' }, { name: 'In4.Cu', type: 'ground' }, { name: 'B.Cu', type: 'signal' }],
 };
 
-// ── Reference designators (match the schematic scheme) ──────────────────
-const REF_PREFIX: Record<string, string> = {
-  led: 'D', diode: 'D', mosfet: 'Q', capacitor: 'C', resistor: 'R',
-  crystal: 'Y', connector: 'J', buzzer: 'LS', button: 'SW', switch: 'SW',
-};
-const refPrefix = (cat: string) => REF_PREFIX[cat] || 'U';
+
 
 // Short silkscreen label for a header pin's net (matches reference: G, 3v3, TX…).
 function shortNet(s: string): string {
@@ -235,7 +231,7 @@ function FpDetail({ cat, fp, silkOn }: { cat: string; fp: Fp; silkOn: boolean })
   return null;
 }
 
-export default function PcbView({ result, onDelete, onCursor, onSelect, focusPart }: PcbViewProps) {
+const PcbView = React.memo(function PcbView({ result, onDelete, onCursor, onSelect, focusPart }: PcbViewProps) {
   const pcb = result?.pcb || {};
   const board = pcb.board || {};
   const W = board.width_mm || 50;
@@ -1027,3 +1023,6 @@ export default function PcbView({ result, onDelete, onCursor, onSelect, focusPar
     </div>
   );
 }
+);
+
+export default PcbView;

@@ -9,7 +9,7 @@ export interface SelInfo { ref: string; partNumber: string; category: string; va
 
 interface InspectorProps { sel: SelInfo | null; result: any }
 
-export default function Inspector({ sel, result }: InspectorProps) {
+function InspectorInner({ sel, result }: InspectorProps) {
   const comps = result?.components?.length ?? 0;
   const nets = (result?.connection_graph?.length ?? result?.netlist?.length) ?? 0;
   const erc: any[] = result?.erc_issues || [];
@@ -58,3 +58,6 @@ export default function Inspector({ sel, result }: InspectorProps) {
     </div>
   );
 }
+
+const Inspector = React.memo(InspectorInner);
+export default Inspector;

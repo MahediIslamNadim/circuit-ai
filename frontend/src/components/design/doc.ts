@@ -59,7 +59,7 @@ export interface SchDoc {
 
 export const REF_PREFIX: Record<string, string> = {
   led: 'D', diode: 'D', mosfet: 'Q', capacitor: 'C', resistor: 'R',
-  crystal: 'Y', connector: 'J', buzzer: 'LS',
+  crystal: 'Y', connector: 'J', buzzer: 'LS', button: 'SW', switch: 'SW',
 };
 export function refPrefix(cat: string): string {
   return REF_PREFIX[cat] || 'U';
@@ -241,6 +241,8 @@ export function resultToDoc(result: any): SchDoc {
 }
 
 // Append a freshly-fetched/placed component to the doc as a new instance.
+// Smart placement: put the new part to the right of all existing content,
+// or below if there's no room on the right, avoiding overlap.
 export function addInstance(doc: SchDoc, comp: any, pos?: { x: number; y: number }): SchDoc {
   const cat = comp.category || 'other';
   const pfx = refPrefix(cat);
@@ -257,9 +259,28 @@ export function addInstance(doc: SchDoc, comp: any, pos?: { x: number; y: number
     if (!names.some(isPwrPinName)) names.push('VCC');
     if (!names.some(isGndPinName)) names.push('GND');
   }
+  // Compute a non-overlapping position if none provided.
+  let x = pos ? snap(pos.x) : 60;
+  let y = pos ? snap(pos.y) : 100;
+  if (!pos && doc.instances.length > 0) {
+    const newSym = buildSymbol({ ref, partNumber: pn, category: cat, value: comp.value, pinNames: names });
+    const maxX = Math.max(...doc.instances.map((i) => {
+      const s = buildSymbol({ ref: i.ref, partNumber: i.partNumber, category: i.category, value: i.value, pinNames: i.pinNames });
+      return i.x + s.w;
+    }));
+    const maxY = Math.max(...doc.instances.map((i) => i.y));
+    // Place to the right with gap; wrap below if off a reasonable canvas.
+    if (maxX + newSym.w + 120 < 1800) {
+      x = maxX + 120;
+      y = 60;
+    } else {
+      x = 60;
+      y = maxY + 140;
+    }
+  }
   const inst: SchInstance = {
     id: uid('i'), ref, partNumber: pn, category: cat, value: comp.value,
-    x: pos ? snap(pos.x) : 60, y: pos ? snap(pos.y) : 100, rot: 0, pinNames: names, comp,
+    x, y, rot: 0, pinNames: names, comp,
   };
   return { ...doc, instances: [...doc.instances, inst] };
 }

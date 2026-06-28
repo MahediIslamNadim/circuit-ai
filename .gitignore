@@ -6,6 +6,9 @@ __pycache__/
 backend/venv/
 venv/
 .venv/
+.coverage
+htmlcov/
+*.xml
 
 # Secrets / env
 .env
@@ -23,8 +26,12 @@ node_modules/
 frontend/.next/
 frontend/out/
 *.tsbuildinfo
+frontend/coverage/
 
 # Logs / OS
 *.log
 *:Zone.Identifier
 .DS_Store
+
+# Claude
+.claude/

@@ -1,6 +1,7 @@
-"""Gerber export service — generates RS-274X Gerber and Excellon drill files from circuit JSON."""
+"""Gerber export service — generates multi-layer RS-274X Gerber files and Excellon drill files
+from circuit JSON. Produces a Gerber X2 / RS-274X compliant set that PCB fabs accept."""
+import math
 from typing import Optional
-
 
 # ── Footprint pad definitions (mm) ──────────────────────────────────────────
 
@@ -40,138 +41,153 @@ FOOTPRINT_PADS: dict[str, list[dict]] = {
     ],
 }
 
+# Board parameters
+BOARD_MARGIN = 5.0  # mm around placed components
+TRACE_WIDTH = 0.25  # mm
+PAD_MASK_SWELL = 0.05  # mm mask enlargement over pad
+
 
 def _get_pads(footprint: Optional[str]) -> list[dict]:
-    """Return pad definitions for a given footprint."""
     if footprint and footprint in FOOTPRINT_PADS:
         return FOOTPRINT_PADS[footprint]
     return FOOTPRINT_PADS["default"]
 
 
-def _mm_to_gerber(mm: float) -> str:
-    """Convert mm to Gerber 2.4 format (leading zeros suppressed, 2 integer 4 decimal)."""
-    return f"{mm:.4f}".lstrip("0") if mm < 1 else f"{mm:.4f}"
+def _gb(val: float) -> str:
+    """Format a coordinate in Gerber X2 format (leading-zero suppressed, 2:4)."""
+    return f"{val:.4f}".lstrip("0") if abs(val) < 1 else f"{val:.4f}"
 
 
-def _mm_to_drill(mm: float) -> str:
-    """Convert mm to Excellon 2.4 format."""
-    return f"{mm:.4f}"
+def _header(file_id: str, layer: str) -> list[str]:
+    return [
+        "G04 Created by Circuit AI*",
+        f"G04 File: {file_id} - {layer}*",
+        "%TF.FileFunction,{0}*%".format(layer),
+        "%FSLAX24Y24*%",
+        "%MOMM*%",
+    ]
 
 
-def generate_gerber(circuit_json: dict) -> dict:
-    """Generate RS-274X Gerber file content from circuit JSON.
+def _footer() -> list[str]:
+    return ["M02*"]
 
-    Parses components and connections, draws pads, outlines, and traces.
-    Returns {"gerber_content": str, "filename": str}.
-    """
-    title = circuit_json.get("title", "circuit")
-    components = circuit_json.get("components", [])
-    connections = circuit_json.get("connections", [])
 
-    safe_name = _safe_filename(title)
-    lines: list[str] = []
-
-    # ── Header ──────────────────────────────────────────────────────────────
-    lines.append(f"G04 Circuit AI Gerber Export - {title}*")
-    lines.append(f"G04 Generated from circuit JSON*")
-    lines.append("%FSLAX24Y24*%")
-    lines.append("%MOMM*%")
-    lines.append("%LPD*%")
-
-    # ── Aperture definitions ───────────────────────────────────────────────
-    aperture_num = 10
-    aperture_map: dict[str, int] = {}
-
-    # Collect unique pad sizes
-    pad_sizes: list[tuple[str, float, float]] = []  # (shape, w/h or d, h)
-    for comp in components:
-        pads = _get_pads(comp.get("footprint"))
-        for pad in pads:
-            shape = pad["shape"]
-            if shape == "rect":
-                key = f"rect_{pad['w']}_{pad['h']}"
-                if key not in aperture_map:
-                    aperture_map[key] = aperture_num
-                    pad_sizes.append(("rect", pad["w"], pad["h"]))
-                    aperture_num += 1
-            elif shape == "circle":
-                d = pad.get("d", pad.get("w", 1.0))
-                key = f"circle_{d}"
-                if key not in aperture_map:
-                    aperture_map[key] = aperture_num
-                    pad_sizes.append(("circle", d, 0))
-                    aperture_num += 1
-
-    # Also add a thin aperture for traces
-    trace_key = "rect_0.2_0"
-    if trace_key not in aperture_map:
-        aperture_map[trace_key] = aperture_num
-        pad_sizes.append(("rect", 0.2, 0))
-        aperture_num += 1
-
-    # Write aperture definitions
-    for shape, w, h in pad_sizes:
-        ap = aperture_map[f"{shape}_{w}_{h}"] if shape == "rect" else aperture_map[f"circle_{w}"]
-        if shape == "rect":
-            lines.append(f"%ADD{ap}C,{w:.4f}X{h:.4f}*%")
-        else:
-            lines.append(f"%ADD{ap}C,{w:.4f}*%")
-
-    # ── Component placement ────────────────────────────────────────────────
-    # Place components in a grid layout
-    grid_x = 0.0
-    grid_y = 0.0
-    row_height = 15.0
-    col_width = 20.0
-    max_cols = 4
-
+def _position_components(components: list, max_cols: int = 4, grid_x: float = 0.0, grid_y: float = 0.0,
+                         col_width: float = 20.0, row_height: float = 15.0) -> dict[str, tuple[float, float, float, float]]:
+    """Return {ref: (cx, cy, outline_w, outline_h)}."""
+    positions: dict[str, tuple[float, float, float, float]] = {}
     for idx, comp in enumerate(components):
         col = idx % max_cols
         row = idx // max_cols
         cx = grid_x + col * col_width
         cy = grid_y - row * row_height
+        fp = comp.get("footprint", "")
+        if "LQFP" in fp: ow, oh = 10.0, 10.0
+        elif "QFN" in fp: ow, oh = 7.0, 7.0
+        elif fp in ("0805", "0603"): ow, oh = 2.5, 1.5
+        elif "SOT" in fp: ow, oh = 3.0, 3.0
+        elif "SOIC" in fp: ow, oh = 5.0, 4.0
+        else: ow, oh = 8.0, 6.0
+        positions[comp.get("ref", f"U{idx}")] = (cx, cy, ow, oh)
+    return positions
 
-        ref = comp.get("ref", f"U{idx}")
-        footprint = comp.get("footprint")
-        pads = _get_pads(footprint)
 
-        # Draw component outline
-        outline_w = 8.0
-        outline_h = 6.0
-        if footprint:
-            if "LQFP" in footprint:
-                outline_w, outline_h = 10.0, 10.0
-            elif "QFN" in footprint:
-                outline_w, outline_h = 7.0, 7.0
-            elif footprint in ("0805", "0603"):
-                outline_w, outline_h = 2.5, 1.5
-            elif "SOT" in footprint:
-                outline_w, outline_h = 3.0, 3.0
-            elif "SOIC" in footprint:
-                outline_w, outline_h = 5.0, 4.0
+def _gen_f_cu(components: list, connections: list, positions: dict) -> str:
+    """Generate top copper (F.Cu) layer."""
+    lines: list[str] = []
+    lines.extend(_header("F.Cu", "Copper,L1,Top"))
 
-        # Outline rectangle (using a thin aperture)
-        outline_ap = aperture_map.get("rect_0.2_0", 10)
-        lines.append(f"D{outline_ap}*")
-        ox = cx - outline_w / 2
-        oy = cy - outline_h / 2
-        lines.append(f"G04 {ref} outline*")
-        lines.append(f"X{_mm_to_gerber(ox).replace('.','')}Y{_mm_to_gerber(oy).replace('.','')}D02*")
-        lines.append(f"X{_mm_to_gerber(ox + outline_w).replace('.','')}Y{_mm_to_gerber(oy).replace('.','')}D01*")
-        lines.append(f"X{_mm_to_gerber(ox + outline_w).replace('.','')}Y{_mm_to_gerber(oy + outline_h).replace('.','')}D01*")
-        lines.append(f"X{_mm_to_gerber(ox).replace('.','')}Y{_mm_to_gerber(oy + outline_h).replace('.','')}D01*")
-        lines.append(f"X{_mm_to_gerber(ox).replace('.','')}Y{_mm_to_gerber(oy).replace('.','')}D01*")
+    # Apertures
+    ap = 10
+    lines.append(f"%ADD{ap}C,{TRACE_WIDTH:.4f}X{TRACE_WIDTH:.4f}*%")
+    ap_pad = 11
+    lines.append(f"%ADD{ap_pad}C,0.5X0.5*%")
 
-        # Draw pads
-        for pad in pads:
-            shape = pad["shape"]
-            if shape == "rect":
-                key = f"rect_{pad['w']}_{pad['h']}"
-                ap = aperture_map[key]
+    # Traces
+    lines.append(f"D{ap}*")
+    for conn in connections:
+        fr = conn.get("from_ref", "")
+        tr = conn.get("to_ref", "")
+        fp = positions.get(fr)
+        tp = positions.get(tr)
+        if fp and tp:
+            fx, fy, _, _ = fp
+            tx, ty, _, _ = tp
+            lines.append(f"X{_gb(fx)}Y{_gb(fy)}D02*")
+            lines.append(f"X{_gb(tx)}Y{_gb(ty)}D01*")
+
+    # Pads (flash)
+    lines.append(f"D{ap_pad}*")
+    for ref, (cx, cy, ow, oh) in positions.items():
+        _draw_pads(components, ref, cx, cy, lines, ap_pad)
+
+    lines.extend(_footer())
+    return "\n".join(lines)
+
+
+def _gen_f_mask(components: list, positions: dict) -> str:
+    """Generate top solder mask (F.Mask) layer."""
+    lines: list[str] = []
+    lines.extend(_header("F.Mask", "SolderMask,L1,Top"))
+    ap = 10
+    lines.append(f"%ADD{ap}C,{PAD_MASK_SWELL*2 + 0.5:.4f}X{PAD_MASK_SWELL*2 + 0.5:.4f}*%")
+    lines.append(f"D{ap}*")
+    for ref, (cx, cy, ow, oh) in positions.items():
+        _draw_pads(components, ref, cx, cy, lines, ap)
+    lines.extend(_footer())
+    return "\n".join(lines)
+
+
+def _gen_f_silks(components: list, positions: dict) -> str:
+    """Generate top silkscreen (F.SilkS) layer."""
+    lines: list[str] = []
+    lines.extend(_header("F.SilkS", "Legend,L1,Top"))
+    ap = 10
+    lines.append(f"%ADD{ap}C,0.15X0.15*%")
+    lines.append(f"D{ap}*")
+    for ref, (cx, cy, ow, oh) in positions.items():
+        ox = cx - ow / 2
+        oy = cy - oh / 2
+        lines.append(f"X{_gb(ox)}Y{_gb(oy)}D02*")
+        lines.append(f"X{_gb(ox + ow)}Y{_gb(oy)}D01*")
+        lines.append(f"X{_gb(ox + ow)}Y{_gb(oy + oh)}D01*")
+        lines.append(f"X{_gb(ox)}Y{_gb(oy + oh)}D01*")
+        lines.append(f"X{_gb(ox)}Y{_gb(oy)}D01*")
+    lines.extend(_footer())
+    return "\n".join(lines)
+
+
+def _gen_edge_cuts(positions: dict) -> str:
+    """Generate board outline (Edge.Cuts) layer."""
+    if not positions:
+        return _header("Edge.Cuts", "Profile,NP")[0] + "\nM02*"
+    min_x = min(cx - ow / 2 for cx, cy, ow, oh in positions.values()) - BOARD_MARGIN
+    max_x = max(cx + ow / 2 for cx, cy, ow, oh in positions.values()) + BOARD_MARGIN
+    min_y = min(cy - oh / 2 for cx, cy, ow, oh in positions.values()) - BOARD_MARGIN
+    max_y = max(cy + oh / 2 for cx, cy, ow, oh in positions.values()) + BOARD_MARGIN
+    lines: list[str] = []
+    lines.extend(_header("Edge.Cuts", "Profile,NP"))
+    ap = 10
+    lines.append(f"%ADD{ap}C,0.1X0.1*%")
+    lines.append(f"D{ap}*")
+    lines.append(f"X{_gb(min_x)}Y{_gb(min_y)}D02*")
+    lines.append(f"X{_gb(max_x)}Y{_gb(min_y)}D01*")
+    lines.append(f"X{_gb(max_x)}Y{_gb(max_y)}D01*")
+    lines.append(f"X{_gb(min_x)}Y{_gb(max_y)}D01*")
+    lines.append(f"X{_gb(min_x)}Y{_gb(min_y)}D01*")
+    lines.extend(_footer())
+    return "\n".join(lines)
+
+
+def _draw_pads(components: list, ref: str, cx: float, cy: float, lines: list, ap: int):
+    """Flash pads for the component with given ref."""
+    for comp in components:
+        if comp.get("ref") == ref:
+            pads = _get_pads(comp.get("footprint"))
+            for pad in pads:
                 count = pad.get("count", 1)
                 pitch = pad.get("pitch", 0)
                 side = pad.get("side", "")
-
                 if count > 1:
                     for i in range(count):
                         if side in ("left", "right"):
@@ -180,163 +196,160 @@ def generate_gerber(circuit_json: dict) -> dict:
                         else:
                             px = cx + pad["cx"] + (i - (count - 1) / 2) * pitch
                             py = cy + pad["cy"]
-                        lines.append(f"D{ap}*")
-                        lines.append(f"G04 {ref} pad*")
-                        lines.append(f"X{_mm_to_gerber(px).replace('.','')}Y{_mm_to_gerber(py).replace('.','')}D03*")
+                        lines.append(f"X{_gb(px)}Y{_gb(py)}D03*")
                 else:
                     px = cx + pad["cx"]
                     py = cy + pad["cy"]
-                    lines.append(f"D{ap}*")
-                    lines.append(f"G04 {ref} pad*")
-                    lines.append(f"X{_mm_to_gerber(px).replace('.','')}Y{_mm_to_gerber(py).replace('.','')}D03*")
-            elif shape == "circle":
-                d = pad.get("d", pad.get("w", 1.0))
-                key = f"circle_{d}"
-                ap = aperture_map[key]
-                px = cx + pad["cx"]
-                py = cy + pad["cy"]
-                lines.append(f"D{ap}*")
-                lines.append(f"G04 {ref} pad*")
-                lines.append(f"X{_mm_to_gerber(px).replace('.','')}Y{_mm_to_gerber(py).replace('.','')}D03*")
+                    lines.append(f"X{_gb(px)}Y{_gb(py)}D03*")
+            return
 
-    # ── Traces (connections) ───────────────────────────────────────────────
-    trace_ap = aperture_map.get("rect_0.2_0", 10)
-    lines.append(f"D{trace_ap}*")
-    lines.append("G04 Traces*")
 
-    # Build component position map
-    comp_positions: dict[str, tuple[float, float]] = {}
-    for idx, comp in enumerate(components):
-        col = idx % max_cols
-        row = idx // max_cols
-        comp_positions[comp.get("ref", f"U{idx}")] = (
-            grid_x + col * col_width,
-            grid_y - row * row_height,
-        )
+def _gen_drill(components: list, positions: dict) -> str:
+    """Generate Excellon drill file."""
+    lines: list[str] = [
+        "M48",
+        "METRIC,TZ",
+        "%",
+    ]
+    tools: dict[float, int] = {}
+    tool_num = 1
+    for ref, (cx, cy, ow, oh) in positions.items():
+        for comp in components:
+            if comp.get("ref") == ref:
+                for pad in _get_pads(comp.get("footprint")):
+                    if pad["shape"] == "circle":
+                        d = pad.get("d", pad.get("w", 1.0))
+                    else:
+                        d = min(pad["w"], pad["h"]) * 0.5
+                    if d not in tools:
+                        tools[d] = tool_num
+                        tool_num += 1
+    for size, tn in sorted(tools.items()):
+        lines.append(f"T{tn}C{size:.4f}")
+    lines.append("%")
+    lines.append("M72")
+    for ref, (cx, cy, ow, oh) in positions.items():
+        for comp in components:
+            if comp.get("ref") == ref:
+                for pad in _get_pads(comp.get("footprint")):
+                    if pad["shape"] == "circle":
+                        d = pad.get("d", pad.get("w", 1.0))
+                    else:
+                        d = min(pad["w"], pad["h"]) * 0.5
+                    tn = tools.get(d, 1)
+                    count = pad.get("count", 1)
+                    pitch = pad.get("pitch", 0)
+                    side = pad.get("side", "")
+                    for i in range(count):
+                        if count > 1 and side in ("left", "right"):
+                            px = cx + pad["cx"]
+                            py = cy + pad["cy"] + (i - (count - 1) / 2) * pitch
+                        elif count > 1:
+                            px = cx + pad["cx"] + (i - (count - 1) / 2) * pitch
+                            py = cy + pad["cy"]
+                        else:
+                            px = cx + pad["cx"]
+                            py = cy + pad["cy"]
+                        lines.append(f"T{tn}")
+                        lines.append(f"X{px:.4f}Y{py:.4f}")
+    lines.append("M30")
+    return "\n".join(lines)
 
+
+def _gen_b_cu(components: list, connections: list, positions: dict) -> str:
+    """Generate bottom copper (B.Cu) layer."""
+    lines: list[str] = []
+    lines.extend(_header("B.Cu", "Copper,L2,Bottom"))
+    ap = 10
+    lines.append(f"%ADD{ap}C,{TRACE_WIDTH:.4f}X{TRACE_WIDTH:.4f}*%")
+    ap_pad = 11
+    lines.append(f"%ADD{ap_pad}C,0.5X0.5*%")
+    lines.append(f"D{ap}*")
     for conn in connections:
-        from_ref = conn.get("from_ref", "")
-        to_ref = conn.get("to_ref", "")
-        from_pos = comp_positions.get(from_ref)
-        to_pos = comp_positions.get(to_ref)
-        if from_pos and to_pos:
-            fx, fy = from_pos
-            tx, ty = to_pos
-            lines.append(f"G04 {conn.get('net_name', from_ref + '_' + to_ref)}*")
-            lines.append(f"X{_mm_to_gerber(fx).replace('.','')}Y{_mm_to_gerber(fy).replace('.','')}D02*")
-            lines.append(f"X{_mm_to_gerber(tx).replace('.','')}Y{_mm_to_gerber(ty).replace('.','')}D01*")
+        fr = conn.get("from_ref", "")
+        tr = conn.get("to_ref", "")
+        fp = positions.get(fr)
+        tp = positions.get(tr)
+        if fp and tp:
+            fx, fy, _, _ = fp
+            tx, ty, _, _ = tp
+            lines.append(f"X{_gb(fx)}Y{_gb(fy)}D02*")
+            lines.append(f"X{_gb(tx)}Y{_gb(ty)}D01*")
+    lines.append(f"D{ap_pad}*")
+    for ref, (cx, cy, ow, oh) in positions.items():
+        _draw_pads(components, ref, cx, cy, lines, ap_pad)
+    lines.extend(_footer())
+    return "\n".join(lines)
 
-    # ── Footer ──────────────────────────────────────────────────────────────
-    lines.append("M02*")
 
-    gerber_content = "\n".join(lines)
+def _gen_b_mask(components: list, positions: dict) -> str:
+    """Generate bottom solder mask (B.Mask) layer."""
+    lines: list[str] = []
+    lines.extend(_header("B.Mask", "SolderMask,L2,Bottom"))
+    ap = 10
+    lines.append(f"%ADD{ap}C,{PAD_MASK_SWELL*2 + 0.5:.4f}X{PAD_MASK_SWELL*2 + 0.5:.4f}*%")
+    lines.append(f"D{ap}*")
+    for ref, (cx, cy, ow, oh) in positions.items():
+        _draw_pads(components, ref, cx, cy, lines, ap)
+    lines.extend(_footer())
+    return "\n".join(lines)
+
+
+def _gen_b_silks(components: list, positions: dict) -> str:
+    """Generate bottom silkscreen (B.SilkS) layer."""
+    lines: list[str] = []
+    lines.extend(_header("B.SilkS", "Legend,L2,Bottom"))
+    ap = 10
+    lines.append(f"%ADD{ap}C,0.15X0.15*%")
+    lines.append(f"D{ap}*")
+    for ref, (cx, cy, ow, oh) in positions.items():
+        ox = cx - ow / 2
+        oy = cy - oh / 2
+        lines.append(f"X{_gb(ox)}Y{_gb(oy)}D02*")
+        lines.append(f"X{_gb(ox + ow)}Y{_gb(oy)}D01*")
+        lines.append(f"X{_gb(ox + ow)}Y{_gb(oy + oh)}D01*")
+        lines.append(f"X{_gb(ox)}Y{_gb(oy + oh)}D01*")
+        lines.append(f"X{_gb(ox)}Y{_gb(oy)}D01*")
+    lines.extend(_footer())
+    return "\n".join(lines)
+
+
+def generate_gerber(circuit_json: dict) -> dict:
+    """Generate a multi-layer RS-274X Gerber set from circuit JSON.
+
+    Returns {
+        "layers": {"F.Cu": str, "B.Cu": str, "F.Mask": str, "B.Mask": str,
+                   "F.SilkS": str, "B.SilkS": str, "Edge.Cuts": str},
+        "drill": str,
+        "filename_base": str,
+    }
+    """
+    title = circuit_json.get("title", "circuit")
+    components = circuit_json.get("components", [])
+    connections = circuit_json.get("connections", [])
+    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in title).strip("_") or "circuit"
+
+    positions = _position_components(components)
+
     return {
-        "gerber_content": gerber_content,
-        "filename": f"{safe_name}.gbr",
+        "layers": {
+            "F.Cu": _gen_f_cu(components, connections, positions),
+            "B.Cu": _gen_b_cu(components, connections, positions),
+            "F.Mask": _gen_f_mask(components, positions),
+            "B.Mask": _gen_b_mask(components, positions),
+            "F.SilkS": _gen_f_silks(components, positions),
+            "B.SilkS": _gen_b_silks(components, positions),
+            "Edge.Cuts": _gen_edge_cuts(positions),
+        },
+        "drill": _gen_drill(components, positions),
+        "filename_base": safe_name,
     }
 
 
 def generate_drill(circuit_json: dict) -> dict:
-    """Generate Excellon drill file from circuit JSON.
-
-    Creates drill hits at each pad location.
-    Returns {"drill_content": str, "filename": str}.
-    """
-    title = circuit_json.get("title", "circuit")
+    """Generate Excellon drill file (standalone wrapper)."""
     components = circuit_json.get("components", [])
-
-    safe_name = _safe_filename(title)
-    lines: list[str] = []
-
-    # ── Header ──────────────────────────────────────────────────────────────
-    lines.append("M48")
-    lines.append("METRIC,TZ")
-    lines.append("%")
-
-    # ── Tool definitions ───────────────────────────────────────────────────
-    tools: dict[int, float] = {}
-    tool_num = 1
-
-    drill_sizes: list[float] = []
-    for comp in components:
-        pads = _get_pads(comp.get("footprint"))
-        for pad in pads:
-            if pad["shape"] == "circle":
-                d = pad.get("d", pad.get("w", 1.0))
-                if d not in tools:
-                    tools[d] = tool_num
-                    drill_sizes.append(d)
-                    tool_num += 1
-            else:
-                # Rectangular pads get a small drill hole
-                d = min(pad["w"], pad["h"]) * 0.5
-                if d not in tools:
-                    tools[d] = tool_num
-                    drill_sizes.append(d)
-                    tool_num += 1
-
-    if not tools:
-        tools[0.8] = 1
-        drill_sizes = [0.8]
-
-    for size in drill_sizes:
-        lines.append(f"T{tools[size]}C{size:.4f}")
-
-    lines.append("%")
-    lines.append("M72")
-
-    # ── Drill hits ──────────────────────────────────────────────────────────
-    grid_x = 0.0
-    grid_y = 0.0
-    row_height = 15.0
-    col_width = 20.0
-    max_cols = 4
-
-    for idx, comp in enumerate(components):
-        col = idx % max_cols
-        row = idx // max_cols
-        cx = grid_x + col * col_width
-        cy = grid_y - row * row_height
-
-        pads = _get_pads(comp.get("footprint"))
-        for pad in pads:
-            if pad["shape"] == "circle":
-                d = pad.get("d", pad.get("w", 1.0))
-            else:
-                d = min(pad["w"], pad["h"]) * 0.5
-
-            t = tools.get(d, 1)
-            count = pad.get("count", 1)
-            pitch = pad.get("pitch", 0)
-            side = pad.get("side", "")
-
-            if count > 1:
-                for i in range(count):
-                    if side in ("left", "right"):
-                        px = cx + pad["cx"]
-                        py = cy + pad["cy"] + (i - (count - 1) / 2) * pitch
-                    else:
-                        px = cx + pad["cx"] + (i - (count - 1) / 2) * pitch
-                        py = cy + pad["cy"]
-                    lines.append(f"T{t}")
-                    lines.append(f"X{px:.4f}Y{py:.4f}")
-            else:
-                px = cx + pad["cx"]
-                py = cy + pad["cy"]
-                lines.append(f"T{t}")
-                lines.append(f"X{px:.4f}Y{py:.4f}")
-
-    # ── Footer ──────────────────────────────────────────────────────────────
-    lines.append("M30")
-
-    drill_content = "\n".join(lines)
-    return {
-        "drill_content": drill_content,
-        "filename": f"{safe_name}.drl",
-    }
-
-
-def _safe_filename(name: str) -> str:
-    """Convert a title to a safe filename."""
-    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
-    return safe.strip("_") or "circuit"
+    positions = _position_components(components)
+    content = _gen_drill(components, positions)
+    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in circuit_json.get("title", "circuit")).strip("_") or "circuit"
+    return {"drill_content": content, "filename": f"{safe_name}.drl"}

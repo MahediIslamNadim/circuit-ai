@@ -9,14 +9,14 @@ interface StatusBarProps {
   cursor?: { x: number; y: number; unit: string } | null;
 }
 
-export default function StatusBar({ result, loading, error, activeTab, cursor }: StatusBarProps) {
+function StatusBarInner({ result, loading, error, activeTab, cursor }: StatusBarProps) {
   const formatTime = (t: number) => {
     if (t < 60) return `${t.toFixed(1)}s`;
     const m = Math.floor(t / 60);
     const s = Math.round(t % 60);
     return `${m}m ${s}s`;
   };
-  const state = loading ? { label: 'Generating…', color: c.cyan }
+  const state = loading ? { label: 'Generating\u2026', color: c.cyan }
     : error ? { label: 'Error', color: c.red }
     : result ? { label: 'Ready', color: c.green }
     : { label: 'Idle', color: c.textDim };
@@ -35,8 +35,8 @@ export default function StatusBar({ result, loading, error, activeTab, cursor }:
   );
 
   const unit = cursor?.unit || (activeTab === 'pcb' ? 'mm' : 'px');
-  const fx = cursor ? cursor.x.toFixed(unit === 'mm' ? 2 : 0) : '—';
-  const fy = cursor ? cursor.y.toFixed(unit === 'mm' ? 2 : 0) : '—';
+  const fx = cursor ? cursor.x.toFixed(unit === 'mm' ? 2 : 0) : '\u2014';
+  const fy = cursor ? cursor.y.toFixed(unit === 'mm' ? 2 : 0) : '\u2014';
   const grid = activeTab === 'pcb' ? '0.5 mm' : '20 px';
 
   const Kbd = ({ children }: { children: React.ReactNode }) => (
@@ -59,13 +59,12 @@ export default function StatusBar({ result, loading, error, activeTab, cursor }:
 
   return (
     <>
-    <style dangerouslySetInnerHTML={{ __html: `@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }` }} />
+    <style dangerouslySetInnerHTML={{ __html: '@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }' }} />
     <div style={{
       height: 26, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 14,
       padding: '0 14px', background: c.bg3, borderTop: `1px solid ${c.border}`,
       fontSize: 11, fontFamily: FONT_SANS,
     }}>
-      {/* Status indicator */}
       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: state.color, fontWeight: 600 }}>
         <span style={{
           width: 7, height: 7, borderRadius: '50%', background: state.color,
@@ -77,8 +76,7 @@ export default function StatusBar({ result, loading, error, activeTab, cursor }:
 
       <div style={{ width: 1, height: 12, background: c.border }} />
 
-      {/* Live coordinates */}
-      <Item icon="✛">
+      <Item icon="\u271B">
         <span style={{ color: c.text2 }}>X</span> {fx}&nbsp;&nbsp;
         <span style={{ color: c.text2 }}>Y</span> {fy} {unit}
       </Item>
@@ -86,25 +84,25 @@ export default function StatusBar({ result, loading, error, activeTab, cursor }:
 
       <div style={{ width: 1, height: 12, background: c.border }} />
 
-      {/* Design stats */}
-      <Item icon="🔧">{comps} parts</Item>
-      <Item icon="🔗">{nets} nets</Item>
-      <Item icon={ercErrors ? '⛔' : '✅'} color={ercErrors ? c.red : ercCount ? c.orange : c.textMuted}>
+      <Item icon="\uD83D\uDD27">{comps} parts</Item>
+      <Item icon="\uD83D\uDD17">{nets} nets</Item>
+      <Item icon={ercErrors ? '\u26D4' : '\u2705'} color={ercErrors ? c.red : ercCount ? c.orange : c.textMuted}>
         {ercCount} ERC{ercErrors ? ` (${ercErrors} err)` : ''}
       </Item>
-      {board && <Item icon="🔲">{board.layers}L · {board.width_mm}×{board.height_mm}mm</Item>}
+      {board && <Item icon="\uD83D\uDD32">{board.layers}L · {board.width_mm}\u00D7{board.height_mm}mm</Item>}
 
       <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 14 }}>
-        {time != null && <Item icon="⏱">{formatTime(time)}</Item>}
+        {time != null && <Item icon="\u23F1">{formatTime(time)}</Item>}
 
-        {/* Keyboard shortcut hints */}
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10, color: c.textDim }}>
-          <Kbd>V</Kbd>
-          <Kbd>W</Kbd>
-          <Kbd>R</Kbd>
-          <Kbd>F</Kbd>
-          <Kbd>L</Kbd>
-          <Kbd>Del</Kbd>
+          <Kbd>Esc</Kbd> schematic
+          <Kbd>W</Kbd> pcb
+          <Kbd>E</Kbd> wiring
+          <Kbd>M</Kbd> sim
+          <Kbd>F</Kbd> firmware
+          <Kbd>H</Kbd> hil
+          <Kbd>J</Kbd> json
+          <Kbd>B</Kbd> bom
         </div>
 
         <div style={{ width: 1, height: 12, background: c.border }} />
@@ -116,3 +114,6 @@ export default function StatusBar({ result, loading, error, activeTab, cursor }:
     </>
   );
 }
+
+const StatusBar = React.memo(StatusBarInner);
+export default StatusBar;

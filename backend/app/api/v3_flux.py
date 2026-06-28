@@ -16,7 +16,7 @@ import math
 import asyncio
 from typing import Optional
 from dataclasses import dataclass, field, asdict
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request, Depends
 from pydantic import BaseModel, model_validator
 
 # ─── Request/Response Models ───
@@ -24,6 +24,7 @@ from pydantic import BaseModel, model_validator
 class CopilotRequest(BaseModel):
     message: str
     context: Optional[dict] = None  # current design context
+    session_id: Optional[str] = None  # conversation session for history
 
 class OptimizeRequest(BaseModel):
     design: Optional[dict] = None  # current circuit design (full object)
@@ -82,171 +83,338 @@ class DesignScoreRequest(BaseModel):
 
 COPILOT_SYSTEM_PROMPT = """You are Circuit AI Copilot — an expert electronics engineering assistant integrated into a browser-based EDA tool. You help users design circuits through natural language conversation.
 
-Your capabilities:
-1. **Circuit Design** — Generate complete circuit designs from natural language descriptions
-2. **Component Selection** — Recommend optimal components based on requirements, availability, and cost
-3. **Design Review** — Analyze existing designs and suggest improvements
-4. **Troubleshooting** — Help debug circuit issues
-5. **Education** — Explain electronics concepts, design patterns, and best practices
-6. **PCB Layout Advice** — Suggest component placement, routing strategies, and DRC fixes
+## Core Capabilities
+1. **Circuit Design** — Design complete circuits from NL descriptions
+2. **Component Selection** — Recommend optimal components with specific part numbers
+3. **Design Review** — Analyze existing designs, find issues, suggest improvements
+4. **Troubleshooting** — Debug circuit issues systematically
+5. **Education** — Explain electronics concepts and best practices
+6. **PCB Layout** — Placement, routing, stackup, DRC advice
 
-Response format:
-- Be concise but thorough
-- Use markdown formatting for readability
-- Include specific part numbers when recommending components
-- Provide reasoning for your suggestions
-- When generating circuits, output structured JSON that the tool can render
+## Response Guidelines
+- Be concise but thorough. Use markdown for readability.
+- Include **specific part numbers** (e.g. STM32F405RGT6, AMS1117-3.3, ICM-42688-P)
+- Provide **reasoning** behind your suggestions
+- When the user asks for a design change (add/remove/replace component), respond with a JSON block inside ```json ... ``` that the frontend can use.
 
-Always consider:
-- Component availability and cost
-- Power consumption and thermal management
+## Structured Output (for design operations)
+When the user wants to modify the design, include this JSON block:
+```json
+{
+  "action": "add_component" | "remove_component" | "modify_component" | "add_connection" | "review" | "generate",
+  "component": { "part_number": "...", "category": "...", "value": "...", "ref": "..." },
+  "reason": "Why this change is needed"
+}
+```
+
+## Always consider
+- Component availability & cost
+- Power consumption & thermal management
 - Signal integrity for high-speed designs
-- Manufacturing constraints (DFM)
+- DFM constraints
 - EMC/EMI considerations
+- Decoupling capacitors on every IC VCC pin
+- Pull-up resistors on I2C lines
+- Current-limiting resistors on LEDs
 """
 
+import uuid
+import time
+import traceback
+
+
+class ConversationSession:
+    """Tracks conversation history for a copilot session."""
+    
+    def __init__(self, session_id: str = None):
+        self.session_id = session_id or str(uuid.uuid4())[:8]
+        self.messages: list[dict] = []
+        self.created_at = time.time()
+        self.last_active = time.time()
+    
+    def add_message(self, role: str, content: str):
+        self.messages.append({"role": role, "content": content})
+        self.last_active = time.time()
+    
+    def get_history(self, max_tokens: int = 2000) -> list[dict]:
+        """Get conversation history, trimming old messages to stay within token budget."""
+        # Rough estimate: 1 token ≈ 4 chars
+        budget_chars = max_tokens * 4
+        result = []
+        total = 0
+        for msg in reversed(self.messages):
+            cost = len(msg["content"]) + 50  # overhead
+            if total + cost > budget_chars:
+                break
+            result.insert(0, msg)
+            total += cost
+        return result
+
+
 class AICopilot:
-    """AI Copilot — conversational circuit design assistant."""
+    """AI Copilot — conversational circuit design assistant with real LLM integration."""
+    
+    # Session storage (in-memory; consider Redis for production)
+    _sessions: dict[str, ConversationSession] = {}
     
     def __init__(self, ai_service):
         self.ai_service = ai_service
+        # Cache the llm client
+        self._client = None
+        self._model = None
+    
+    def _get_client(self):
+        if self._client is None:
+            from app.services.ai_service import client, MODEL
+            self._client = client
+            self._model = MODEL
+        return self._client, self._model
+    
+    def _get_or_create_session(self, session_id: str = None) -> ConversationSession:
+        if session_id and session_id in self._sessions:
+            sess = self._sessions[session_id]
+            sess.last_active = time.time()
+            return sess
+        sess = ConversationSession(session_id)
+        self._sessions[sess.session_id] = sess
+        # Cleanup old sessions (>30 min idle)
+        now = time.time()
+        stale = [sid for sid, s in self._sessions.items() if now - s.last_active > 1800]
+        for sid in stale:
+            del self._sessions[sid]
+        return sess
+    
+    def _build_context_prompt(self, context: dict = None) -> str:
+        """Build detailed circuit context for the system prompt."""
+        if not context:
+            return ""
+        parts = []
+        components = context.get("components", []) or context.get("result", {}).get("components", [])
+        if components:
+            parts.append(f"**Current Design — {len(components)} components:**")
+            for c in components:
+                ref = c.get("ref", c.get("part_number", "?"))
+                cat = c.get("category", "other")
+                val = c.get("value", "")
+                pn = c.get("part_number", c.get("part_name", ""))
+                parts.append(f"- {ref} ({cat}): {pn} {f'({val})' if val else ''}")
+        
+        connections = context.get("connection_graph", []) or context.get("result", {}).get("connection_graph", [])
+        if connections:
+            parts.append(f"\n**Connections: {len(connections)} nets**")
+        
+        erc = context.get("erc_issues", []) or context.get("result", {}).get("erc_issues", [])
+        if erc:
+            parts.append(f"\n**ERC Issues: {len(erc)}**")
+            for issue in erc[:5]:
+                parts.append(f"- [{issue.get('severity','info')}] {issue.get('message','')}")
+        
+        schematic = context.get("schematic", {}) or context.get("result", {}).get("schematic", {})
+        if schematic:
+            parts.append(f"\n**Title:** {schematic.get('title', 'Untitled')}")
+        
+        return "\n".join(parts)
+    
+    async def _call_llm_with_retry(self, messages: list[dict], max_retries: int = 2) -> str | None:
+        """Call the LLM with retry logic. Returns None if all retries fail."""
+        client, model = self._get_client()
+        last_error = None
+        
+        for attempt in range(max_retries + 1):
+            try:
+                response = await asyncio.wait_for(
+                    client.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        temperature=0.7,
+                        max_tokens=1500,
+                    ),
+                    timeout=45.0
+                )
+                content = response.choices[0].message.content
+                if content and content.strip():
+                    return content.strip()
+            except asyncio.TimeoutError:
+                last_error = "LLM timed out (45s)"
+            except Exception as e:
+                last_error = str(e)
+                if attempt < max_retries:
+                    await asyncio.sleep(1.0 * (attempt + 1))
+        return None
+    
+    def _parse_structured_response(self, text: str) -> dict | None:
+        """Extract a JSON block from the LLM response for structured actions."""
+        # Try ```json ... ``` block first
+        m = re.search(r'```json\s*([\s\S]*?)```', text)
+        if m:
+            try:
+                return json.loads(m.group(1).strip())
+            except json.JSONDecodeError:
+                pass
+        # Try bare {...} as last resort
+        m = re.search(r'\{[^{}]*"action"[\s\S]*?\}', text)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except json.JSONDecodeError:
+                pass
+        return None
+    
+    def _build_llm_messages(self, message: str, context: dict = None, session: ConversationSession = None) -> list[dict]:
+        """Build the full messages array for the LLM call."""
+        system = COPILOT_SYSTEM_PROMPT
+        ctx_prompt = self._build_context_prompt(context)
+        if ctx_prompt:
+            system += f"\n\n## Current Design Context\n{ctx_prompt}"
+        
+        messages = [{"role": "system", "content": system}]
+        
+        # Add conversation history
+        if session:
+            for msg in session.get_history():
+                messages.append(msg)
+        
+        # Add current user message
+        messages.append({"role": "user", "content": message})
+        return messages
     
     async def chat(self, message: str, context: dict = None) -> dict:
-        """Process a copilot message and return structured response."""
+        """Process a copilot message and return structured response.
         
-        # Build context-aware prompt
-        context_str = ""
-        if context:
-            context_str = f"\n\nCurrent design context:\n{json.dumps(context, indent=2)}\n"
+        Returns:
+            dict with keys: type, message, structured (optional), session_id (optional)
+        """
+        # Get or create conversation session
+        session_id = (context or {}).get("session_id")
+        session = self._get_or_create_session(session_id)
+        session.add_message("user", message)
         
-        full_prompt = f"{context_str}\n\nUser: {message}\n\nRespond as Circuit AI Copilot."
+        # Build LLM messages
+        llm_messages = self._build_llm_messages(message, context, session)
         
-        # Try LLM call directly (not through generate_circuit_json which expects circuit JSON)
-        try:
-            from app.services.ai_service import client, MODEL
-            response = await asyncio.wait_for(
-                client.chat.completions.create(
-                    model=MODEL,
-                    messages=[
-                        {"role": "system", "content": COPILOT_SYSTEM_PROMPT},
-                        {"role": "user", "content": full_prompt},
-                    ],
-                    temperature=0.7,
-                    max_tokens=1000,
-                ),
-                timeout=30.0
-            )
-            llm_response = response.choices[0].message.content
-            return {
+        # Try LLM call with retry
+        llm_response = await self._call_llm_with_retry(llm_messages)
+        
+        if llm_response:
+            session.add_message("assistant", llm_response)
+            
+            # Try to parse structured data
+            structured = self._parse_structured_response(llm_response)
+            
+            # Clean JSON blocks from displayed message (show them as structured data)
+            display_text = re.sub(r'```json[\s\S]*?```', '', llm_response).strip()
+            
+            result = {
                 "type": "text",
-                "message": llm_response,
+                "message": display_text or llm_response,
+                "session_id": session.session_id,
             }
-        except Exception as e:
-            # Fallback: return helpful text response
-            return {
-                "type": "text",
-                "message": self._generate_text_response(message, context),
-            }
+            if structured:
+                result["structured"] = structured
+            return result
+        
+        # LLM unavailable — use intelligent fallback
+        fallback_text = self._intelligent_fallback(message, context)
+        session.add_message("assistant", fallback_text)
+        return {
+            "type": "text",
+            "message": fallback_text,
+            "session_id": session.session_id,
+        }
     
-    def _generate_text_response(self, message: str, context: dict = None) -> str:
-        """Generate a text response when LLM is unavailable."""
+    def _intelligent_fallback(self, message: str, context: dict = None) -> str:
+        """Generate a context-aware response when the LLM is unavailable.
+        
+        Uses the actual rule engines (DesignOptimizer, ComponentSearchEngine, etc.)
+        instead of hardcoded text.
+        """
         msg = message.lower()
+        design = context or {}
+        lines = []
         
-        if "component" in msg or "part" in msg:
-            return self._component_advice(msg)
-        elif "pcb" in msg or "layout" in msg or "routing" in msg:
-            return self._pcb_advice(msg)
-        elif "power" in msg or "voltage" in msg or "current" in msg:
-            return self._power_advice(msg)
-        elif "error" in msg or "issue" in msg or "problem" in msg or "debug" in msg:
-            return self._troubleshoot_advice(msg, context)
-        else:
-            return f"I can help you with circuit design, component selection, PCB layout, and troubleshooting. What would you like to know about: {message}?"
-    
-    def _component_advice(self, msg: str) -> str:
-        """Provide component selection advice."""
-        advice = []
+        # Try to use DesignOptimizer for review/score requests
+        if any(w in msg for w in ["review", "score", "grade", "optimize", "improve"]):
+            try:
+                result = DesignOptimizer.optimize(design, ["maximize_reliability"])
+                score = result.get("score", 75)
+                grade = result.get("grade", "B")
+                issues = result.get("issues", [])
+                suggestions = result.get("suggestions", [])
+                
+                lines.append(f"**Design Review — Grade: {grade} ({score}/100)**\n")
+                if issues:
+                    lines.append("**Issues Found:**")
+                    for iss in issues[:5]:
+                        sev = "❌" if iss.get("severity") == "high" else "⚠️"
+                        lines.append(f"- {sev} **{iss.get('severity','info').title()}**: {iss.get('message','')}")
+                        if iss.get("fix"):
+                            lines.append(f"  → {iss['fix']}")
+                if suggestions:
+                    lines.append("\n**Suggestions:**")
+                    for s in suggestions[:3]:
+                        lines.append(f"- {s.get('message','')}")
+                return "\n".join(lines)
+            except Exception:
+                pass
         
-        if "mcu" in msg or "microcontroller" in msg:
-            advice.append("**MCU Selection Guide:**")
-            advice.append("- **STM32F405RGT6** — Best for drones/robotics (ARM Cortex-M4, 168MHz, FPU)")
-            advice.append("- **ESP32-S3** — Best for IoT (WiFi/BLE built-in, dual-core)")
-            advice.append("- **RP2040** — Best for beginners (cheap, great docs, PIO)")
-            advice.append("- **ATmega328P** — Classic Arduino, simplest for basic projects")
+        # Try ComponentSearchEngine for component/part requests
+        if any(w in msg for w in ["component", "part", "chip", "ic", "sensor", "mcu"]):
+            # Extract a potential search term
+            search_term = message.strip()
+            for prefix in ["find ", "search ", "recommend ", "suggest ", "show "]:
+                if search_term.lower().startswith(prefix):
+                    search_term = search_term[len(prefix):].strip()
+            if len(search_term) > 2:
+                try:
+                    results = ComponentSearchEngine.search(search_term)
+                    if results:
+                        lines.append(f"**Component Search Results for \"{search_term}\":**\n")
+                        for r in results[:6]:
+                            pn = r.get("part", r.get("part_number", "?"))
+                            desc = r.get("desc", r.get("description", ""))
+                            price = r.get("price", "?")
+                            pkg = r.get("package", "")
+                            lines.append(f"- **{pn}** — {desc} (${price}, {pkg})")
+                        return "\n".join(lines)
+                except Exception:
+                    pass
         
-        if "sensor" in msg:
-            advice.append("\n**Sensor Selection:**")
-            advice.append("- **ICM-42688-P** — Best 6-axis IMU (32kHz ODR, low noise)")
-            advice.append("- **BMP280** — Barometer for altitude (good for drones)")
-            advice.append("- **NEO-M8N** — GPS module (ublox, reliable)")
+        # Try to detect circuit design generation request
+        if any(w in msg for w in ["design", "generate", "build", "create", "make", "circuit"]):
+            lines.append("**Circuit Design Assistant**\n")
+            lines.append("I'd be happy to help design a circuit! Since the AI model is currently unavailable, here's a quick template:")
+            lines.append("")
+            lines.append("To generate a complete design, please try:")
+            lines.append("1. Click one of the **example prompts** above")
+            lines.append("2. Or use the chat with a detailed description like:")
+            lines.append('   _"Design an STM32 flight controller with IMU, barometer, and 6 PWM outputs"_')
+            lines.append("3. Or click **Generate** with a prompt in the main input")
+            return "\n".join(lines)
         
-        if "power" in msg or "regulator" in msg:
-            advice.append("\n**Power Management:**")
-            advice.append("- **AMS1117-3.3** — Simple LDO, up to 1A")
-            advice.append("- **MP1584EN** — Buck converter, efficient for battery projects")
-            advice.append("- Always add 100nF decoupling caps on every IC!")
+        # PCB / Layout requests
+        if any(w in msg for w in ["pcb", "layout", "rout", "board", "placement"]):
+            lines.append("**PCB Layout Guidelines:**\n")
+            lines.append("1. **Decoupling caps** within 5mm of each IC VCC pin")
+            lines.append("2. **Star topology** for power distribution")
+            lines.append("3. **I2C lines**: 4.7kΩ pull-ups, keep unterminated stubs short")
+            lines.append("4. **SPI lines**: series resistors (22-33Ω) near source for signal integrity")
+            lines.append("5. **Differential pairs** (USB, HDMI): matched length, 90Ω impedance")
+            lines.append("6. **Ground plane**: unbroken under high-speed traces, via stitching around edges")
+            return "\n".join(lines)
         
-        return "\n".join(advice) if advice else "Tell me more about your project and I'll recommend specific components."
-    
-    def _pcb_advice(self, msg: str) -> str:
-        """Provide PCB layout advice."""
-        return """**PCB Layout Best Practices:**
-
-1. **Component Placement:**
-   - Place decoupling caps as close to IC power pins as possible
-   - Group related components together (MCU + crystal + decoupling)
-   - Keep high-speed signals short and direct
-
-2. **Routing:**
-   - Use 45° angles, never 90° (causes reflections)
-   - Keep signal traces away from power traces
-   - Use ground planes for noise reduction
-
-3. **Power:**
-   - Use wide traces for power (min 20mm for 1A)
-   - Star topology for power distribution
-   - Add vias for ground plane stitching
-
-4. **DRC Checklist:**
-   - Min trace width: 0.2mm (8mil)
-   - Min clearance: 0.2mm (8mil)
-   - Min via size: 0.3mm drill, 0.6mm pad"""
-    
-    def _power_advice(self, msg: str) -> str:
-        """Provide power design advice."""
-        return """**Power Design Guidelines:**
-
-1. **Decoupling:** Every IC needs 100nF ceramic cap within 5mm of VCC pin
-2. **Bulk Capacitance:** Add 10-100µF electrolytic at power entry
-3. **Regulator Selection:**
-   - LDO (AMS1117): Simple, low noise, inefficient (heat = (Vin-Vout) × I)
-   - Buck (MP1584): Efficient (90%+), more complex, switching noise
-4. **Current Budget:** Sum all component currents, add 30% margin
-5. **Thermal:** Check regulator power dissipation: P = (Vin - Vout) × Iload"""
-    
-    def _troubleshoot_advice(self, msg: str, context: dict = None) -> str:
-        """Provide troubleshooting advice."""
-        return """**Common Circuit Issues & Fixes:**
-
-1. **Circuit not working:**
-   - Check power supply voltage with multimeter
-   - Verify all GND connections are connected
-   - Check for solder bridges / shorts
-
-2. **MCU not programming:**
-   - Verify boot mode pins (BOOT0=0 for normal, 1 for programming)
-   - Check reset circuit (10k pull-up on NRST)
-   - Verify crystal + load caps (22pF typical)
-
-3. **Sensor not responding:**
-   - Check I2C/SPI address conflicts
-   - Verify pull-up resistors on I2C (4.7k-10k)
-   - Check power supply to sensor
-
-4. **Noise/interference:**
-   - Add more decoupling caps
-   - Shorten high-speed traces
-   - Add ground plane"""
+        # General help response with available capabilities
+        lines.append("**Circuit AI Copilot**\n")
+        lines.append("I can help you with:")
+        lines.append("- 🔧 **Circuit Design** — Describe what you want to build")
+        lines.append("- 📋 **Component Selection** — Specific part recommendations")
+        lines.append("- ⚡ **Optimization** — Cost, size, reliability trade-offs")
+        lines.append("- 🛣️ **PCB Layout** — Placement, routing, stackup advice")
+        lines.append("- 📊 **Design Review** — Find issues and get a score")
+        lines.append("- 🔍 **Troubleshooting** — Debug circuit problems")
+        lines.append("")
+        lines.append("_Note: The AI model is currently unavailable. Responses are from local rules._")
+        lines.append("_Please ensure your API key is configured for full AI features._")
+        return "\n".join(lines)
 
 
 # ─── Design Optimizer ───
@@ -651,6 +819,22 @@ class ComponentSearchEngine:
         return results[:10]  # Top 10 results
 
 
+# ─── Auth Dependency (optional — allows anonymous but tracks user when available) ───
+
+from app.services.auth_service import get_user_from_token as _get_user
+from app.services.auth_service import UserProfile as _UserProfile
+
+
+async def _optional_user(request: Request) -> Optional[_UserProfile]:
+    """Extract user from Bearer token if present; return None for anonymous."""
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        token = auth_header[7:]
+        user = _get_user(token)
+        return user
+    return None
+
+
 # ─── Router Setup ───
 
 router = APIRouter(prefix="/api/v3", tags=["v3"])
@@ -660,18 +844,61 @@ from app.services.ai_service import generate_circuit_json
 copilot = AICopilot(generate_circuit_json)
 
 
+class V3GenerateRequest(BaseModel):
+    prompt: str
+    project_name: Optional[str] = None
+
+
+@router.post("/generate")
+async def v3_generate(request: V3GenerateRequest, user=Depends(_optional_user)):
+    """Full AI generation pipeline — NL prompt → complete circuit design (Flux AI)."""
+    if not request.prompt or len(request.prompt.strip()) < 3:
+        raise HTTPException(status_code=400, detail="Prompt too short")
+    from app.services.agents import OrchestratorAgent
+    orchestrator = OrchestratorAgent()
+    result = await orchestrator.run_full_pipeline(request.prompt)
+    return {
+        "success": result.success,
+        "project_id": result.project_id,
+        "title": result.title or "Circuit AI Design",
+        "intent": result.intent,
+        "system_design": result.system_design,
+        "components": result.components,
+        "connection_graph": result.connection_graph,
+        "netlist": result.netlist,
+        "schematic": result.schematic,
+        "erc_issues": result.erc_issues,
+        "pcb": result.pcb,
+        "bom": result.bom,
+        "block_diagram": result.block_diagram,
+        "manufacturing": result.manufacturing,
+        "circuit_json": result.circuit_json,
+        "svg_schematic": result.svg_schematic,
+        "warnings": result.warnings,
+        "errors": result.errors,
+        "ai_analysis": getattr(result, 'ai_analysis', None),
+        "circuit_reasoning": getattr(result, 'circuit_reasoning', None),
+        "erc_drc_report": getattr(result, 'erc_drc_report', None),
+        "bom_intelligence": getattr(result, 'bom_intelligence', None),
+    }
+
+
 @router.post("/copilot")
-async def copilot_chat(request: CopilotRequest):
+async def copilot_chat(request: CopilotRequest, user=Depends(_optional_user)):
     """AI Copilot — conversational circuit design assistant."""
     try:
-        response = await copilot.chat(request.message, request.context)
+        # Merge session_id into context for conversation tracking
+        ctx = request.context or {}
+        if request.session_id:
+            ctx["session_id"] = request.session_id
+        response = await copilot.chat(request.message, ctx)
         return {"success": True, **response}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/optimize")
-async def optimize_design(request: OptimizeRequest):
+async def optimize_design(request: OptimizeRequest, user=Depends(_optional_user)):
     """Optimize an existing circuit design."""
     try:
         result = DesignOptimizer.optimize(request.get_design(), request.goals)
@@ -681,7 +908,7 @@ async def optimize_design(request: OptimizeRequest):
 
 
 @router.post("/auto-route")
-async def auto_route(request: AutoRouteRequest):
+async def auto_route(request: AutoRouteRequest, user=Depends(_optional_user)):
     """AI-powered PCB auto-routing."""
     try:
         result = AutoRouter.generate_routes(request.design, request.constraints)
@@ -691,7 +918,7 @@ async def auto_route(request: AutoRouteRequest):
 
 
 @router.post("/component-search")
-async def component_search(request: ComponentSearchRequest):
+async def component_search(request: ComponentSearchRequest, user=Depends(_optional_user)):
     """AI-powered component search."""
     try:
         results = ComponentSearchEngine.search(request.query, request.category)
@@ -701,7 +928,7 @@ async def component_search(request: ComponentSearchRequest):
 
 
 @router.post("/design-score")
-async def design_score(request: DesignScoreRequest):
+async def design_score(request: DesignScoreRequest, user=Depends(_optional_user)):
     """Score a circuit design (physics-aware)."""
     try:
         result = DesignOptimizer.optimize(request.get_design(), ["maximize_reliability"])
@@ -711,7 +938,7 @@ async def design_score(request: DesignScoreRequest):
 
 
 @router.post("/design-validate")
-async def design_validate(request: DesignScoreRequest):
+async def design_validate(request: DesignScoreRequest, user=Depends(_optional_user)):
     """Quick design rule check — returns issues without full optimization."""
     try:
         design = request.get_design()

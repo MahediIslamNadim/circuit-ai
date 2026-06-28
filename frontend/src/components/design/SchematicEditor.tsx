@@ -29,7 +29,19 @@ interface SchematicEditorProps {
 
 type Sel = { kind: 'inst' | 'wire'; id: string } | null;
 
-export default function SchematicEditor({ doc, onDocChange, result, loading, onCursor, onSelect, focusRef }: SchematicEditorProps) {
+const MULTI_SEL_SEP = '|'; // used to encode "kind|id" into a multi-selection set
+
+function _selIds(sel: Sel, ms: Set<string>, kind: 'inst' | 'wire'): string[] {
+  const out: string[] = [];
+  if (sel?.kind === kind) out.push(sel.id);
+  ms.forEach((key) => {
+    const [k, id] = key.split(MULTI_SEL_SEP);
+    if (k === kind) out.push(id);
+  });
+  return [...new Set(out)];
+}
+
+const SchematicEditor = React.memo(function SchematicEditor({ doc, onDocChange, result, loading, onCursor, onSelect, focusRef }: SchematicEditorProps) {
   const svgRef = useRef<SVGSVGElement>(null);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 40, y: 40 });
@@ -37,14 +49,24 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
   const [hovered, setHovered] = useState<string | null>(null);
   const [hoveredWire, setHoveredWire] = useState<string | null>(null);
   const [selected, setSelected] = useState<Sel>(null);
+  const [multiSel, setMultiSel] = useState<Set<string>>(new Set());
   const [showErc, setShowErc] = useState(true);
   const [maximized, setMaximized] = useState(false);
   const [showLabels, setShowLabels] = useState(true);
   const [tool, setTool] = useState<Tool>('select');
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
+
+  // Snap guides: alignment lines drawn during drag
+  const [snapGuides, setSnapGuides] = useState<{ dir: 'h' | 'v'; pos: number }[]>([]);
+
+  // Selection rectangle (drag-box select on empty canvas)
+  const [selRect, setSelRect] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const selRectStart = useRef<{ x: number; y: number } | null>(null);
+  const fitViewRef = useRef<() => void>(() => {});
 
   // Live drag preview (avoids one undo step per pixel).
-  const [dragPreview, setDragPreview] = useState<{ id: string; x: number; y: number } | null>(null);
-  const dragId = useRef<string | null>(null);
+  const [dragPreview, setDragPreview] = useState<{ id: string; x: number; y: number }[] | null>(null);
+  const dragSet = useRef<Set<string>>(new Set()); // multi-drag set of instance IDs
   const dragLast = useRef({ x: 0, y: 0 });
   const panStart = useRef({ x: 0, y: 0 });
 
@@ -69,9 +91,40 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
     return m;
   }, [instances]);
 
+  // Copy/paste buffer — must be after instById / symMap.
+  const copyBuffer = useRef<SchInstance[]>([]);
+  const copySel = useCallback(() => {
+    const ids = _selIds(selected, multiSel, 'inst');
+    if (ids.length === 0) return;
+    copyBuffer.current = ids.map((id) => ({ ...instById[id] }));
+  }, [selected, multiSel, instById]);
+  const pasteSel = useCallback(() => {
+    if (copyBuffer.current.length === 0) return;
+    const offset = 60;
+    const newInstances = copyBuffer.current.map((inst, i) => {
+      const newId = `inst${Date.now().toString(36)}_${i}`;
+      const sym = symMap[inst.id];
+      const pinNames = sym
+        ? sym.pins.map((p) => p.name)
+        : (inst.pinNames || []);
+      const maxRefNum = Math.max(0, ...doc.instances.map((x) => {
+        const m = x.ref?.match(/\d+$/);
+        return m ? parseInt(m[0], 10) : 0;
+      }));
+      const prefix = (inst.ref || 'U').replace(/\d+$/, '');
+      return { ...inst, id: newId, x: inst.x + offset, y: inst.y + offset, ref: `${prefix}${maxRefNum + 1 + i}`, pinNames };
+    });
+    onDocChange({ ...doc, instances: [...doc.instances, ...newInstances] });
+    setSelected({ kind: 'inst', id: newInstances[0].id });
+    setMultiSel(new Set(newInstances.slice(1).map((inst) => `inst${MULTI_SEL_SEP}${inst.id}`)));
+  }, [doc, symMap, onDocChange]);
+
   // Effective position (drag preview overrides committed position).
   const posOf = useCallback((inst: SchInstance) => {
-    if (dragPreview && dragPreview.id === inst.id) return { x: dragPreview.x, y: dragPreview.y };
+    if (dragPreview) {
+      const p = dragPreview.find((d) => d.id === inst.id);
+      if (p) return { x: p.x, y: p.y };
+    }
     return { x: inst.x, y: inst.y };
   }, [dragPreview]);
 
@@ -145,32 +198,39 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
   }, [doc, onDocChange]);
 
   const rotateSel = useCallback(() => {
-    if (selected?.kind !== 'inst') return;
-    const inst = instById[selected.id];
-    if (!inst) return;
-    updateInst(inst.id, { rot: (((inst.rot + 90) % 360) as Rot) });
-  }, [selected, instById, updateInst]);
+    const ids = _selIds(selected, multiSel, 'inst');
+    if (ids.length === 0) return;
+    onDocChange({
+      ...doc,
+      instances: doc.instances.map((i) =>
+        ids.includes(i.id) ? { ...i, rot: (((i.rot + 90) % 360) as Rot) } : i
+      ),
+    });
+  }, [selected, multiSel, doc, onDocChange]);
 
   const mirrorSel = useCallback(() => {
-    if (selected?.kind !== 'inst') return;
-    const inst = instById[selected.id];
-    if (!inst) return;
-    updateInst(inst.id, { mirror: !inst.mirror });
-  }, [selected, instById, updateInst]);
+    const ids = _selIds(selected, multiSel, 'inst');
+    if (ids.length === 0) return;
+    onDocChange({
+      ...doc,
+      instances: doc.instances.map((i) =>
+        ids.includes(i.id) ? { ...i, mirror: !i.mirror } : i
+      ),
+    });
+  }, [selected, multiSel, doc, onDocChange]);
 
   const deleteSel = useCallback(() => {
-    if (!selected) return;
-    if (selected.kind === 'inst') {
-      onDocChange({
-        ...doc,
-        instances: doc.instances.filter((i) => i.id !== selected.id),
-        wires: doc.wires.filter((w) => w.a.instId !== selected.id && w.b.instId !== selected.id),
-      });
-    } else {
-      onDocChange({ ...doc, wires: doc.wires.filter((w) => w.id !== selected.id) });
-    }
+    const instIds = _selIds(selected, multiSel, 'inst');
+    const wireIds = _selIds(selected, multiSel, 'wire');
+    if (instIds.length === 0 && wireIds.length === 0) return;
+    onDocChange({
+      ...doc,
+      instances: doc.instances.filter((i) => !instIds.includes(i.id)),
+      wires: doc.wires.filter((w) => !wireIds.includes(w.id) && !instIds.includes(w.a.instId) && !instIds.includes(w.b.instId)),
+    });
     setSelected(null);
-  }, [selected, doc, onDocChange]);
+    setMultiSel(new Set());
+  }, [selected, multiSel, doc, onDocChange]);
 
   // ── Wire drawing ──
   const inferNet = useCallback((a: PinRef, b: PinRef): { net: string; type: string } => {
@@ -194,12 +254,12 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
     setPendingPin(null);
   }, [tool, pendingPin, inferNet, doc, onDocChange]);
 
-  // Esc cancels a pending wire / fullscreen.
+  // Esc cancels a pending wire / fullscreen / clears multi-select.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'TEXTAREA' || tag === 'INPUT') return;
-      if (e.key === 'Escape') { setPendingPin(null); if (maximized) setMaximized(false); }
+      if (e.key === 'Escape') { setPendingPin(null); if (maximized) setMaximized(false); setMultiSel(new Set()); setCtxMenu(null); }
       else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSel(); }
       else if (e.key.toLowerCase() === 'r') rotateSel();
       else if (e.key.toLowerCase() === 'f') mirrorSel();
@@ -207,10 +267,20 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
       else if (e.key.toLowerCase() === 'w') setTool('wire');
       else if (e.key.toLowerCase() === 'd') setTool('delete');
       else if (e.key.toLowerCase() === 'l') setShowLabels((v) => !v);
+      else if (e.key.toLowerCase() === 'g') fitViewRef.current();
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        if (instances.length > 0) {
+          setSelected({ kind: 'inst', id: instances[0].id });
+          setMultiSel(new Set(instances.slice(1).map((i) => `inst${MULTI_SEL_SEP}${i.id}`)));
+        }
+      }
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') { e.preventDefault(); copySel(); }
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') { e.preventDefault(); pasteSel(); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [maximized, deleteSel, rotateSel, mirrorSel]);
+  }, [maximized, deleteSel, rotateSel, mirrorSel, instances, copySel, pasteSel]);
 
   // ── Pan / zoom / drag interaction ──
   const onWheel = useCallback((e: React.WheelEvent) => {
@@ -219,31 +289,66 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
     setZoom((z) => Math.max(0.25, Math.min(3.5, z * delta)));
   }, []);
 
+  const SNAP_TOLERANCE = 8;
+
   const onMouseDown = useCallback((e: React.MouseEvent) => {
+    if (e.button === 2) return; // right-click handled by onContextMenu
     if (e.button === 1 || e.button === 0) {
-      if (e.button === 0 && !e.altKey) { setSelected(null); setPendingPin((p) => (tool === 'wire' ? p : null)); }
+      if (e.button === 0 && !e.altKey && tool === 'select') {
+        // Start selection rectangle if not clicking on a component
+        setCtxMenu(null);
+        const w = toWorld(e.clientX, e.clientY);
+        selRectStart.current = { x: e.clientX, y: e.clientY };
+        setSelRect({ x1: w.x, y1: w.y, x2: w.x, y2: w.y });
+      } else if (e.button === 0 && !e.altKey) {
+        setSelected(null);
+        setMultiSel(new Set());
+        setPendingPin((p) => (tool === 'wire' ? p : null));
+      }
       setPanning(true);
       panStart.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
       e.preventDefault();
     }
-  }, [pan, tool]);
+  }, [pan, tool, toWorld]);
 
   const onMouseMove = useCallback((e: React.MouseEvent) => {
     if (onCursor) { const w = toWorld(e.clientX, e.clientY); onCursor({ x: w.x, y: w.y, unit: 'px' }); }
     if (tool === 'wire' && pendingPin) setCursorWorld(toWorld(e.clientX, e.clientY));
     if (panning) {
+      if (selRectStart.current && tool === 'select' && !dragSet.current.size) {
+        const w = toWorld(e.clientX, e.clientY);
+        const s = toWorld(selRectStart.current.x, selRectStart.current.y);
+        setSelRect({ x1: s.x, y1: s.y, x2: w.x, y2: w.y });
+      }
       setPan({ x: e.clientX - panStart.current.x, y: e.clientY - panStart.current.y });
-    } else if (dragId.current) {
+    } else if (dragSet.current.size > 0) {
       const dx = (e.clientX - dragLast.current.x) / zoom;
       const dy = (e.clientY - dragLast.current.y) / zoom;
       dragLast.current = { x: e.clientX, y: e.clientY };
       setDragPreview((prev) => {
-        const inst = instById[dragId.current!];
-        const base = prev || { id: inst.id, x: inst.x, y: inst.y };
-        return { id: inst.id, x: base.x + dx, y: base.y + dy };
+        const base = prev || [...dragSet.current].map((id) => {
+          const inst = instById[id];
+          return { id, x: inst.x, y: inst.y };
+        });
+        const moved = base.map((d) => ({ id: d.id, x: d.x + dx, y: d.y + dy }));
+        // Snap guides
+        const guides: { dir: 'h' | 'v'; pos: number }[] = [];
+        for (const d of moved) {
+          const inst = instById[d.id];
+          if (!inst) continue;
+          for (const other of instances) {
+            if (other.id === d.id || dragSet.current.has(other.id)) continue;
+            const ox = posOf(other).x;
+            const oy = posOf(other).y;
+            if (Math.abs(d.x - ox) < SNAP_TOLERANCE) guides.push({ dir: 'v', pos: d.x });
+            if (Math.abs(d.y - oy) < SNAP_TOLERANCE) guides.push({ dir: 'h', pos: d.y });
+          }
+        }
+        setSnapGuides(guides);
+        return moved;
       });
     }
-  }, [panning, zoom, instById, tool, pendingPin, toWorld, onCursor]);
+  }, [panning, zoom, instById, instances, tool, pendingPin, toWorld, onCursor, posOf]);
 
   // Report selection to the shell Inspector.
   useEffect(() => {
@@ -266,24 +371,91 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
 
   const endInteraction = useCallback(() => {
     setPanning(false);
-    if (dragId.current && dragPreview) {
-      updateInst(dragId.current, { x: snap(dragPreview.x), y: snap(dragPreview.y) });
+    setSnapGuides([]);
+    // Commit selection rectangle
+    if (selRect) {
+      const rx1 = Math.min(selRect.x1, selRect.x2);
+      const ry1 = Math.min(selRect.y1, selRect.y2);
+      const rx2 = Math.max(selRect.x1, selRect.x2);
+      const ry2 = Math.max(selRect.y1, selRect.y2);
+      const hits = instances.filter((inst) => {
+        const sym = symMap[inst.id];
+        if (!sym) return false;
+        const o = posOf(inst);
+        return o.x + sym.w >= rx1 && o.x <= rx2 && o.y + sym.h >= ry1 && o.y <= ry2;
+      });
+      if (hits.length > 0) {
+        setSelected({ kind: 'inst', id: hits[0].id });
+        setMultiSel(new Set(hits.slice(1).map((h) => `inst${MULTI_SEL_SEP}${h.id}`)));
+      }
+      setSelRect(null);
+      selRectStart.current = null;
     }
-    dragId.current = null;
+    // Commit multi-drag
+    if (dragSet.current.size > 0 && dragPreview) {
+      const patches: Record<string, Partial<SchInstance>> = {};
+      dragPreview.forEach((d) => { patches[d.id] = { x: snap(d.x), y: snap(d.y) }; });
+      onDocChange({
+        ...doc,
+        instances: doc.instances.map((i) => (patches[i.id] ? { ...i, ...patches[i.id] } : i)),
+      });
+    }
+    dragSet.current = new Set();
     setDragPreview(null);
-  }, [dragPreview, updateInst]);
+  }, [dragPreview, doc, instances, symMap, posOf, onDocChange, selected, selRect]);
 
   const startDrag = useCallback((e: React.MouseEvent, inst: SchInstance) => {
     e.stopPropagation();
     if (e.altKey) return; // alt = pan
-    setSelected({ kind: 'inst', id: inst.id });
     if (tool === 'delete') { setSelected({ kind: 'inst', id: inst.id }); return; }
     if (tool !== 'select') return;
-    dragId.current = inst.id;
+    setCtxMenu(null);
+    const isMulti = e.ctrlKey || e.metaKey;
+    // Toggle multi-select FIRST, then build drag set from the toggled state.
+    let primarySel = selected;
+    let multiSet = multiSel;
+    if (isMulti) {
+      const key = `inst${MULTI_SEL_SEP}${inst.id}`;
+      const newMulti = new Set(multiSel);
+      if (newMulti.has(key)) { newMulti.delete(key); } else { newMulti.add(key); }
+      setMultiSel(newMulti);
+      multiSet = newMulti;
+      if (selected?.id !== inst.id) setSelected({ kind: 'inst', id: inst.id });
+      primarySel = { kind: 'inst', id: inst.id };
+    } else {
+      setSelected({ kind: 'inst', id: inst.id });
+      setMultiSel(new Set());
+      multiSet = new Set();
+      primarySel = { kind: 'inst', id: inst.id };
+    }
+    // Build drag set from final selection state
+    const dragIds = new Set<string>();
+    if (primarySel?.kind === 'inst') dragIds.add(primarySel.id);
+    multiSet.forEach((key) => { const [k, id] = key.split(MULTI_SEL_SEP); if (k === 'inst') dragIds.add(id); });
+    dragSet.current = dragIds;
     dragLast.current = { x: e.clientX, y: e.clientY };
-  }, [tool]);
+  }, [tool, selected, multiSel]);
 
-  const fitView = useCallback(() => { setZoom(1); setPan({ x: 40, y: 40 }); }, []);
+  const fitView = useCallback(() => {
+    if (instances.length === 0) { setZoom(1); setPan({ x: 40, y: 40 }); return; }
+    const r = svgRef.current?.getBoundingClientRect();
+    if (!r) return;
+    const pad = 80;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    instances.forEach((inst) => {
+      const sym = symMap[inst.id];
+      if (!sym) return;
+      const o = posOf(inst);
+      minX = Math.min(minX, o.x); minY = Math.min(minY, o.y);
+      maxX = Math.max(maxX, o.x + sym.w); maxY = Math.max(maxY, o.y + sym.h);
+    });
+    const contentW = maxX - minX + pad * 2;
+    const contentH = maxY - minY + pad * 2;
+    const z = Math.min(r.width / contentW, r.height / contentH, 2.5);
+    setZoom(z);
+    setPan({ x: (r.width - contentW * z) / 2 - (minX - pad) * z, y: (r.height - contentH * z) / 2 - (minY - pad) * z });
+  }, [instances, symMap, posOf]);
+  fitViewRef.current = fitView;
   const selectedInst = selected?.kind === 'inst' ? instById[selected.id] : null;
 
   // ── Render ──
@@ -294,6 +466,10 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
         : { flex: 1, height: '100%', overflow: 'hidden', position: 'relative', display: 'flex', flexDirection: 'column', background: c.bg }}
       onWheel={onWheel} onMouseDown={onMouseDown} onMouseMove={onMouseMove}
       onMouseUp={endInteraction} onMouseLeave={() => { endInteraction(); onCursor?.(null); }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        if (selected || multiSel.size > 0) setCtxMenu({ x: e.clientX, y: e.clientY });
+      }}
     >
       {/* Keyframe animations */}
       <style>{`
@@ -305,7 +481,7 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
       <div style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '5px 10px', borderBottom: `1px solid ${c.border}`, background: c.bg2, flexShrink: 0 }}>
         <span style={{ fontSize: 11, fontWeight: 700, color: c.text2, marginRight: 8, letterSpacing: 0.3 }}>SCHEMATIC</span>
         {[
-          { label: '⊡', title: 'Fit to view', action: fitView },
+          { label: '⊡', title: 'Fit to view (G)', action: fitView },
           { label: '＋', title: 'Zoom in', action: () => setZoom((z) => Math.min(3.5, z * 1.2)) },
           { label: '－', title: 'Zoom out', action: () => setZoom((z) => Math.max(0.25, z / 1.2)) },
         ].map((b) => (
@@ -329,7 +505,7 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
         <div style={{ marginLeft: 'auto', display: 'flex', gap: 12, alignItems: 'center' }}>
           <span style={{ padding: '2px 8px', background: c.bg3, border: `1px solid ${c.border2}`, borderRadius: 4, color: c.textDim, fontSize: 9, fontFamily: FONT_MONO }}>snap 20px</span>
           <span style={{ fontSize: 10, color: c.cyan }}>
-            {tool === 'wire' ? (pendingPin ? '▸ click a pin to finish wire · Esc to cancel' : '▸ click a pin to start a wire') : tool === 'delete' ? '▸ click a part/wire to delete' : '▸ drag to move · R rotate · F mirror'}
+            {tool === 'wire' ? (pendingPin ? '▸ click a pin to finish wire · Esc to cancel' : '▸ click a pin to start a wire') : tool === 'delete' ? '▸ click a part/wire to delete' : '▸ Ctrl+click multi · drag-box · R rotate · F mirror · ⌘C/V copy'}
           </span>
           {instances.length > 0 && <span style={{ fontSize: 10, color: c.textDim }}>{instances.length} parts · {doc.wires.length} nets</span>}
           {hoveredWire && (() => {
@@ -373,7 +549,23 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
               return (
                 <g key={w.id} opacity={dim ? 0.18 : 1} style={{ cursor: tool === 'delete' ? 'pointer' : 'default' }}
                   onMouseEnter={() => setHoveredWire(w.id)} onMouseLeave={() => setHoveredWire(null)}
-                  onClick={(e) => { e.stopPropagation(); if (tool === 'delete') { onDocChange({ ...doc, wires: doc.wires.filter((x) => x.id !== w.id) }); } else setSelected({ kind: 'wire', id: w.id }); }}>
+                  onMouseDown={(e) => { if (tool !== 'delete') e.stopPropagation(); }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (tool === 'delete') { onDocChange({ ...doc, wires: doc.wires.filter((x) => x.id !== w.id) }); return; }
+                    if (e.ctrlKey || e.metaKey) {
+                      const key = `wire${MULTI_SEL_SEP}${w.id}`;
+                      setMultiSel((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(key)) { next.delete(key); } else { next.add(key); }
+                        return next;
+                      });
+                      setSelected({ kind: 'wire', id: w.id });
+                    } else {
+                      setSelected({ kind: 'wire', id: w.id });
+                      setMultiSel(new Set());
+                    }
+                  }}>
                   <path d={w.d} fill="none" stroke="transparent" strokeWidth={10} />
                   <path d={w.d} fill="none" stroke={isSel ? c.cyan : isHov ? c.text : w.color} strokeWidth={isSel ? 2.4 : isHov ? 2 : 1.6} strokeLinejoin="round" opacity={0.9} filter={isSel ? 'url(#glow-sm)' : isHov ? 'url(#glow-sm)' : undefined} />
                   {showLabels && w.net && (() => {
@@ -429,8 +621,19 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
                   onMouseEnter={() => setHovered(inst.id)} onMouseLeave={() => setHovered(null)}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (tool === 'delete') { onDocChange({ ...doc, instances: doc.instances.filter((i) => i.id !== inst.id), wires: doc.wires.filter((w) => w.a.instId !== inst.id && w.b.instId !== inst.id) }); setSelected(null); }
-                    else setSelected({ kind: 'inst', id: inst.id });
+                    if (tool === 'delete') { onDocChange({ ...doc, instances: doc.instances.filter((i) => i.id !== inst.id), wires: doc.wires.filter((w) => w.a.instId !== inst.id && w.b.instId !== inst.id) }); setSelected(null); return; }
+                    if (e.ctrlKey || e.metaKey) {
+                      const key = `inst${MULTI_SEL_SEP}${inst.id}`;
+                      setMultiSel((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(key)) { next.delete(key); } else { next.add(key); }
+                        return next;
+                      });
+                      setSelected({ kind: 'inst', id: inst.id });
+                    } else {
+                      setSelected({ kind: 'inst', id: inst.id });
+                      setMultiSel(new Set());
+                    }
                   }}
                 >
                   {drawn.body}
@@ -472,6 +675,21 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
                 </g>
               );
             })()}
+          {/* snap guide lines */}
+          {hasResult && snapGuides.map((g, i) => (
+            g.dir === 'h'
+              ? <line key={`sg${i}`} x1={-2000} y1={g.pos} x2={2000} y2={g.pos} stroke={c.cyan} strokeWidth={0.6} strokeDasharray="4 3" opacity={0.6} pointerEvents="none" />
+              : <line key={`sg${i}`} x1={g.pos} y1={-2000} x2={g.pos} y2={2000} stroke={c.cyan} strokeWidth={0.6} strokeDasharray="4 3" opacity={0.6} pointerEvents="none" />
+          ))}
+
+          {/* selection rectangle */}
+          {selRect && (() => {
+            const x = Math.min(selRect.x1, selRect.x2);
+            const y = Math.min(selRect.y1, selRect.y2);
+            const w = Math.abs(selRect.x2 - selRect.x1);
+            const h = Math.abs(selRect.y2 - selRect.y1);
+            return <rect x={x} y={y} width={w} height={h} fill="rgba(0,210,255,0.06)" stroke={c.cyan} strokeWidth={1} strokeDasharray="4 3" rx={2} />;
+          })()}
           </g>
         </svg>
 
@@ -481,14 +699,39 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
           if (!hw) return null;
           const r = svgRef.current?.getBoundingClientRect();
           if (!r) return null;
-          const midSvgX = (hw.mx + pan.x) * zoom;
-          const midSvgY = (hw.my + pan.y) * zoom;
+          const midSvgX = pan.x + hw.mx * zoom;
+          const midSvgY = pan.y + hw.my * zoom;
           return (
             <div style={{ position: 'absolute', left: midSvgX + 12, top: midSvgY - 18, background: 'rgba(6,8,13,0.92)', border: `1px solid ${c.border}`, borderRadius: 6, padding: '4px 9px', fontSize: 10, color: c.text2, fontFamily: FONT_MONO, pointerEvents: 'none', whiteSpace: 'nowrap', backdropFilter: 'blur(6px)', boxShadow: '0 2px 10px rgba(0,0,0,0.4)', zIndex: 50 }}>
               <span style={{ color: hw.color }}>●</span> {hw.net}
             </div>
           );
         })()}
+
+        {/* Context menu */}
+        {ctxMenu && (
+          <div style={{ position: 'fixed', left: ctxMenu.x, top: ctxMenu.y, background: 'rgba(10,14,24,0.96)', border: `1px solid ${c.border}`, borderRadius: 8, backdropFilter: 'blur(12px)', boxShadow: '0 6px 24px rgba(0,0,0,0.5)', zIndex: 1000, minWidth: 160, padding: '4px 0' }}
+            onClick={() => setCtxMenu(null)} onMouseLeave={() => setCtxMenu(null)}>
+            {[
+              { label: '⟳ Rotate 90°', shortcut: 'R', action: rotateSel, show: _selIds(selected, multiSel, 'inst').length > 0 },
+              { label: '⇌ Mirror', shortcut: 'F', action: mirrorSel, show: _selIds(selected, multiSel, 'inst').length > 0 },
+              { separator: true },
+              { label: '📋 Copy', shortcut: '⌘C', action: copySel, show: _selIds(selected, multiSel, 'inst').length > 0 },
+              { label: '📄 Paste', shortcut: '⌘V', action: pasteSel, show: true },
+              { separator: true },
+              { label: '🗑 Delete', shortcut: 'Del', action: deleteSel, show: true },
+            ].filter((m: any) => m.show ?? true).map((m: any, i) => (
+              m.separator
+                ? <div key={`ctx${i}`} style={{ height: 1, background: c.border, margin: '4px 0' }} />
+                : <button key={`ctx${i}`} onClick={m.action}
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', background: 'transparent', border: 'none', padding: '8px 14px', color: c.text2, fontSize: 12, cursor: 'pointer', textAlign: 'left', gap: 24 }}
+                  onMouseEnter={(e) => (e.currentTarget.style.background = c.bg2)} onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}>
+                  <span>{m.label}</span>
+                  <kbd style={{ fontFamily: FONT_MONO, fontSize: 9, color: c.textDim, background: c.bg3, padding: '1px 5px', borderRadius: 3 }}>{m.shortcut}</kbd>
+                </button>
+            ))}
+          </div>
+        )}
 
         {/* Loading overlay */}
         {loading && (
@@ -524,6 +767,9 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
                 <div style={{ fontSize: 11, fontWeight: 700, color: getCatColor(selectedInst.category) }}>◆ Properties</div>
                 {selectedInst.category && (
                   <span style={{ fontSize: 9, fontWeight: 700, textTransform: 'uppercase', color: getCatColor(selectedInst.category), background: `${getCatColor(selectedInst.category)}1a`, border: `1px solid ${getCatColor(selectedInst.category)}44`, borderRadius: 4, padding: '1px 5px' }}>{selectedInst.category}</span>
+                )}
+                {multiSel.size > 0 && (
+                  <span style={{ fontSize: 9, fontWeight: 700, color: c.cyan, background: c.cyanGlow, border: `1px solid ${c.cyan}44`, borderRadius: 4, padding: '1px 5px' }}>+{multiSel.size}</span>
                 )}
               </div>
               <button onClick={() => { setSelected(null); }} title="Close (Esc)" style={{ background: 'transparent', border: 'none', color: c.textMuted, fontSize: 14, cursor: 'pointer', lineHeight: 1, padding: 2 }}>×</button>
@@ -650,6 +896,7 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
                   { key: 'R', label: 'Rotate' },
                   { key: 'F', label: 'Mirror' },
                   { key: 'L', label: 'Net Labels' },
+                  { key: 'G', label: 'Fit View' },
                   { key: 'Del', label: 'Delete' },
                 ].map((s) => (
                   <div key={s.key} style={{ display: 'flex', alignItems: 'center', gap: 6, background: c.bg2, border: `1px solid ${c.border}`, borderRadius: 8, padding: '6px 12px' }}>
@@ -668,3 +915,6 @@ export default function SchematicEditor({ doc, onDocChange, result, loading, onC
     </div>
   );
 }
+);
+
+export default SchematicEditor;

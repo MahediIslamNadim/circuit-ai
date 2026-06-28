@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from typing import Optional
 from app.services.agents import OrchestratorAgent
+from app.services.harness.service import record_circuit_generation
 from db import get_db
 
 router = APIRouter()
@@ -26,6 +27,8 @@ class RefineRequest(BaseModel):
 
 
 class GenerateResponse(BaseModel):
+    model_config = {"populate_by_name": True}
+    
     success: bool
     project_id: Optional[int] = None
     title: Optional[str] = None
@@ -47,9 +50,13 @@ class GenerateResponse(BaseModel):
     errors: list = []
     warnings: list = []
     generation_time: float = 0.0
+    ai_analysis: Optional[dict] = None
+    circuit_reasoning: Optional[dict] = None
+    erc_drc_report: Optional[dict] = None
+    bom_intelligence: Optional[dict] = None
 
 
-@router.post("/generate", response_model=GenerateResponse)
+@router.post("/generate", response_model=GenerateResponse, response_model_exclude_none=False)
 async def generate_circuit(request: GenerateRequest):
     """Run the full multi-agent pipeline to generate a circuit design."""
     if not request.prompt or len(request.prompt.strip()) < 5:
@@ -57,9 +64,15 @@ async def generate_circuit(request: GenerateRequest):
 
     start_time = time.time()
 
-    # Run multi-agent pipeline
+    # Run multi-agent pipeline (includes Flux AI intelligence layer)
     orchestrator = OrchestratorAgent()
     result = await orchestrator.run_full_pipeline(request.prompt)
+
+    # Intelligence fields are now populated inside agents.py pipeline
+    ai_analysis = getattr(result, 'ai_analysis', None)
+    circuit_reasoning = getattr(result, 'circuit_reasoning', None)
+    erc_drc_report = getattr(result, 'erc_drc_report', None)
+    bom_report = getattr(result, 'bom_intelligence', None)
 
     generation_time = time.time() - start_time
 
@@ -113,6 +126,20 @@ async def generate_circuit(request: GenerateRequest):
 
                 db.commit()
                 result.project_id = project_id
+
+                # Record in HarnessOS for persistence & audit trail
+                try:
+                    harness_data = {
+                        "components": result.components,
+                        "connection_graph": result.connection_graph,
+                        "schematic": result.schematic,
+                        "erc_issues": result.erc_issues,
+                        "svg_schematic": result.svg_schematic,
+                        "circuit_json": result.circuit_json,
+                    }
+                    record_circuit_generation(request.prompt, harness_data)
+                except Exception as e:
+                    result.warnings.append(f"HarnessOS record warning: {str(e)}")
             finally:
                 pass  # Singleton — don't close
         except Exception as e:
@@ -139,6 +166,17 @@ async def generate_circuit(request: GenerateRequest):
         errors=result.errors,
         warnings=result.warnings,
         generation_time=round(generation_time, 2),
+        ai_analysis=ai_analysis,
+        circuit_reasoning=circuit_reasoning,
+        erc_drc_report={
+            "overall_score": erc_drc_report.overall_score,
+            "summary": erc_drc_report.summary,
+            "erc_issues_count": len(erc_drc_report.erc_issues),
+            "drc_issues_count": len(erc_drc_report.drc_issues),
+            "signal_issues_count": len(erc_drc_report.signal_issues),
+            "power_budget": erc_drc_report.power_budget,
+        } if erc_drc_report else None,
+        bom_intelligence=bom_report,
     )
 
 
@@ -153,8 +191,34 @@ async def refine_circuit(request: RefineRequest):
     from app.services.design_editor import DesignEditor, assemble_design
 
     start = time.time()
-    comps, intent, summary = DesignEditor.apply(request.instruction, request.components, request.intent)
+    comps, intent, summary, handled = DesignEditor.apply(request.instruction, request.components, request.intent)
     data = assemble_design(comps, intent, request.instruction)
+
+    # Run Flux AI intelligence on refined design
+    ai_analysis = None
+    circuit_reasoning = None
+    erc_drc_report = None
+    bom_report = None
+    try:
+        from app.services.ai_engineer import analyze_and_enhance
+        ai_analysis = analyze_and_enhance(request.instruction, comps, data.get("connection_graph", []))
+    except Exception:
+        pass
+    try:
+        from app.services.circuit_reasoning import enhance_with_circuit_reasoning
+        circuit_reasoning = enhance_with_circuit_reasoning(request.instruction, comps, data.get("connection_graph", []))
+    except Exception:
+        pass
+    try:
+        from app.services.erc_drc import run_full_analysis
+        erc_drc_report = run_full_analysis(comps, data.get("connection_graph", []))
+    except Exception:
+        pass
+    try:
+        from app.services.bom_intelligence import bom_intelligence_report
+        bom_report = bom_intelligence_report(comps)
+    except Exception:
+        pass
 
     return GenerateResponse(
         success=True,
@@ -175,6 +239,17 @@ async def refine_circuit(request: RefineRequest):
         manufacturing=data["manufacturing"],
         circuit_json=data["circuit_json"],
         generation_time=round(time.time() - start, 2),
+        ai_analysis=ai_analysis,
+        circuit_reasoning=circuit_reasoning,
+        erc_drc_report={
+            "overall_score": erc_drc_report.overall_score,
+            "summary": erc_drc_report.summary,
+            "erc_issues_count": len(erc_drc_report.erc_issues),
+            "drc_issues_count": len(erc_drc_report.drc_issues),
+            "signal_issues_count": len(erc_drc_report.signal_issues),
+            "power_budget": erc_drc_report.power_budget,
+        } if erc_drc_report else None,
+        bom_intelligence=bom_report,
     )
 
 

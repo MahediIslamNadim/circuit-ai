@@ -1,15 +1,13 @@
-"""Advanced Component Fetcher.
+"""Smart Component Resolution System — cache → AI → online → alternative.
 
-Enriches any part number with structured engineering data (specs, pinout,
-footprint, datasheet, suggested alternatives and an estimated unit price).
+Resolution chain:
+  1. Local DB cache (instant repeat lookups)
+  2. AI provider (OpenRouter / any LLM) — for unknown parts.
+  3. Online distributors (Octopart, LCSC) — real manufacturer data.
+  4. Alternative suggestion — same spec, package, voltage from local DB.
+  5. Offline fallback — deterministic catalog so the endpoint never hard-fails.
 
-Resolution order:
-  1. Local DB cache (the ``components`` table) — instant repeat lookups.
-  2. AI provider (OpenRouter, reusing the ai_service client) — for unknown parts.
-  3. Deterministic offline fallback (ai_service lookup tables) — when no API key
-     is configured or the AI call fails, so the endpoint never hard-fails.
-
-Successful AI fetches are written back into the components table, so the
+Successful fetches are written back into the components table, so the
 searchable component library grows as users explore new parts.
 """
 import os
@@ -179,35 +177,89 @@ async def _fetch_ai(part_number: str) -> Optional[dict]:
     if not os.getenv("OPENAI_API_KEY"):
         return None
     try:
-        from app.services.ai_service import client, MODEL
+        from app.services.ai_service import call_llm_with_retry
 
-        response = await asyncio.wait_for(
-            client.chat.completions.create(
-                model=MODEL,
-                messages=[
-                    {"role": "system", "content": _FETCH_PROMPT},
-                    {"role": "user", "content": f"Part number: {part_number}"},
-                ],
-                response_format={"type": "json_object"},
-                temperature=0.1,
-            ),
-            timeout=45.0,
+        raw_text = await call_llm_with_retry(
+            messages=[
+                {"role": "system", "content": _FETCH_PROMPT},
+                {"role": "user", "content": f"Part number: {part_number}"},
+            ],
+            temperature=0.1,
         )
-        raw = json.loads(response.choices[0].message.content)
+        raw = json.loads(raw_text)
         normalized = _normalize_ai(raw)
         if not normalized["part_number"]:
             normalized["part_number"] = part_number.strip()
         return normalized
-    except (asyncio.TimeoutError, json.JSONDecodeError, KeyError, Exception):
+    except (RuntimeError, json.JSONDecodeError, KeyError, Exception):
         return None
 
 
+async def _fetch_online(part_number: str) -> Optional[dict]:
+    """Fetch from online distributors (Octopart, LCSC). Returns None if all fail."""
+    try:
+        from app.services.online_fetcher import fetch_online
+        return await fetch_online(part_number)
+    except Exception:
+        return None
+
+
+def _find_local_alternatives(
+    part_number: str,
+    category: Optional[str] = None,
+    voltage_max: Optional[float] = None,
+    current_max: Optional[float] = None,
+    package: Optional[str] = None,
+    limit: int = 5,
+) -> list[dict]:
+    """Find alternative components from local DB matching similar specs."""
+    try:
+        from app.services.online_fetcher import find_alternatives
+        return find_alternatives(part_number, category, voltage_max, current_max, package, limit)
+    except Exception:
+        return []
+
+
+def _build_not_found_response(part_number: str, category: Optional[str] = None) -> dict:
+    """Build a 'not found' response with alternative suggestions from local DB."""
+    alternatives = _find_local_alternatives(part_number, category=category)
+    alt_message = ""
+    if alternatives:
+        alt_parts = [a.get("part_number", "?") for a in alternatives[:3]]
+        alt_message = f" Try these alternatives: {', '.join(alt_parts)}"
+
+    return {
+        "found": False,
+        "part_number": part_number,
+        "manufacturer": "",
+        "category": category or "other",
+        "package": "",
+        "footprint": "",
+        "voltage_min": None,
+        "voltage_max": None,
+        "current_max": None,
+        "datasheet_url": "",
+        "description": f"{part_number} — not found in any source.{alt_message}",
+        "specs": {},
+        "pinout": [],
+        "alternatives": [a.get("part_number", "?") for a in alternatives],
+        "price": 0.0,
+        "stock": 0,
+        "source": "not_found",
+    }
+
+
 async def fetch_component(part_number: str, force_refresh: bool = False) -> dict:
-    """Fetch enriched data for a part number, using cache → AI → offline."""
+    """Fetch enriched data for a part number using the full resolution chain.
+
+    Chain: cache → AI → online (Octopart/LCSC) → local alternative → offline fallback.
+    Always returns a record (never raises past validation).
+    """
     part_number = (part_number or "").strip()
     if not part_number:
         raise ValueError("part_number is required")
 
+    # 1) Local cache (instant, unless force_refresh)
     if not force_refresh:
         cached = get_cached(part_number)
         if cached:
@@ -215,6 +267,7 @@ async def fetch_component(part_number: str, force_refresh: bool = False) -> dict
             cached["found"] = True
             return cached
 
+    # 2) AI provider (if key configured)
     ai = await _fetch_ai(part_number)
     if ai and ai.get("found"):
         try:
@@ -223,10 +276,106 @@ async def fetch_component(part_number: str, force_refresh: bool = False) -> dict
             pass  # caching is best-effort; never fail the request on it
         return ai
 
-    return _offline_record(part_number)
+    # 3) Online distributors (Octopart / LCSC)
+    online = await _fetch_online(part_number)
+    if online and online.get("found"):
+        try:
+            _upsert(online)
+        except Exception:
+            pass
+        return online
+
+    # 4) Try AI result even if "found=False" — maybe the AI had partial info
+    if ai and ai.get("category") != "other":
+        return ai
+
+    # 5) Alternative suggestion (different component, same specs)
+    # Determine category from whatever data we have (AI, online, or offline fallback)
+    cat = None
+    if ai and ai.get("category"):
+        cat = ai["category"]
+    elif online and online.get("category"):
+        cat = online["category"]
+    else:
+        # Build offline record to get category for alternative search
+        _offline = _offline_record(part_number)
+        cat = _offline.get("category")
+    # Try with category first, then without for broader matches
+    alternatives = _find_local_alternatives(part_number, category=cat)
+    if not alternatives:
+        alternatives = _find_local_alternatives(part_number)
+    if alternatives:
+        best = alternatives[0]
+        best["source"] = "alternative"
+        best["description"] = (
+            f"{part_number} not found — suggested alternative: {best.get('part_number')} "
+            f"(by {best.get('manufacturer', 'unknown')})"
+        )
+        best["alternatives"] = [a.get("part_number", "?") for a in alternatives[1:4]]
+        best["found"] = True
+        return best
+
+    # 6) Offline fallback (deterministic catalog)
+    offline = _offline_record(part_number)
+    if offline.get("found"):
+        return offline
+
+    # 7) Full not-found response with any partial alternatives
+    return _build_not_found_response(part_number, category=None)
 
 
 async def fetch_many(part_numbers: list[str], force_refresh: bool = False) -> list[dict]:
     """Fetch several components concurrently."""
     tasks = [fetch_component(pn, force_refresh) for pn in part_numbers]
     return await asyncio.gather(*tasks)
+
+
+async def resolve_component(part_number: str) -> dict:
+    """High-level resolution: full chain with explicit resolution method.
+
+    Returns a dict with:
+      - component: the best available component data
+      - resolution_method: which step succeeded ("cache", "ai", "online", "alternative", "offline", "not_found")
+      - alternatives: list of alternative parts (if any)
+    """
+    part_number = (part_number or "").strip()
+    if not part_number:
+        raise ValueError("part_number is required")
+
+    # Try full chain
+    result = await fetch_component(part_number, force_refresh=True)
+
+    source = result.get("source", "unknown")
+    if source == "cache":
+        resolution_method = "cache"
+    elif source == "ai":
+        resolution_method = "ai"
+    elif source == "online":
+        resolution_method = "online"
+    elif source == "alternative":
+        resolution_method = "alternative"
+    elif source == "offline":
+        resolution_method = "offline"
+    else:
+        resolution_method = "not_found"
+
+    # If not found, try harder: purely local DB alternative search
+    if resolution_method == "not_found":
+        alts = _find_local_alternatives(part_number, limit=10)
+        if alts:
+            result = {
+                **result,
+                "part_number": alts[0].get("part_number", part_number),
+                "manufacturer": alts[0].get("manufacturer", ""),
+                "category": alts[0].get("category", "other"),
+                "description": f"{part_number} discontinued — best alternative: {alts[0].get('part_number')}",
+                "alternatives": [a.get("part_number") for a in alts],
+            }
+            resolution_method = "alternative"
+            result["found"] = True
+
+    return {
+        "component": result,
+        "resolution_method": resolution_method,
+        "alternatives": result.get("alternatives", []),
+    }

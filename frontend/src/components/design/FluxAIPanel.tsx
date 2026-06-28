@@ -52,6 +52,7 @@ interface FluxAIPanelProps {
   prompt: string;
   setPrompt: (p: string) => void;
   onSend: () => void;
+  onSendWithText?: (text: string) => void;
   loading: boolean;
   result: any;
   error: string;
@@ -74,18 +75,41 @@ function inline(text: string): React.ReactNode[] {
 function Markdown({ text }: { text: string }) {
   const out: React.ReactNode[] = [];
   let list: React.ReactNode[] = [];
+  let tblRows: string[][] | null = null;
+  let tblKey = 0;
   const flush = () => { if (list.length) { out.push(<ul key={`ul${out.length}`} style={{ margin: '4px 0', paddingLeft: 18 }}>{list}</ul>); list = []; } };
-  text.split('\n').forEach((ln, i) => {
+  const flushTable = () => {
+    if (!tblRows) return;
+    out.push(React.createElement('table', { key: `t${tblKey++}`, style: { width: '100%', borderCollapse: 'collapse', margin: '4px 0', fontSize: 10, color: c.text } },
+      React.createElement('tbody', null,
+        tblRows.map((row, ri) => React.createElement('tr', { key: ri },
+          row.map((cell, ci) => React.createElement('td', { key: ci, style: { border: `1px solid ${c.border2}`, padding: '2px 6px' } }, inline(cell)))
+        ))
+      )
+    ));
+    tblRows = null;
+  };
+  text.split('\n').forEach((ln) => {
     const t = ln.trim();
     const bullet = t.match(/^[-*•]\s+(.*)/);
     const numbered = t.match(/^\d+\.\s+(.*)/);
-    if (bullet) { list.push(<li key={i} style={{ marginBottom: 2 }}>{inline(bullet[1])}</li>); return; }
-    if (numbered) { list.push(<li key={i} style={{ marginBottom: 2 }}>{inline(numbered[1])}</li>); return; }
+    const tableRow = t.match(/^\|(.+)\|/);
+    if (tableRow && !t.includes('---')) {
+      flush();
+      const cells = tableRow[1].split('|').map((s) => s.trim()).filter(Boolean);
+      if (tblRows) tblRows.push(cells); else tblRows = [cells];
+      return;
+    }
+    flushTable();
+    if (bullet) { list.push(<li key={out.length}>{inline(bullet[1])}</li>); return; }
+    if (numbered) { list.push(<li key={out.length}>{inline(numbered[1])}</li>); return; }
     flush();
-    if (/^#{1,4}\s+/.test(t)) { out.push(<div key={i} style={{ fontWeight: 700, marginTop: out.length ? 7 : 0, marginBottom: 2, color: c.text }}>{inline(t.replace(/^#{1,4}\s+/, ''))}</div>); return; }
-    if (t === '') { out.push(<div key={i} style={{ height: 6 }} />); return; }
-    out.push(<div key={i} style={{ marginBottom: 2 }}>{inline(t)}</div>);
+    if (/^#{1,4}\s+/.test(t)) { out.push(<div key={out.length} style={{ fontWeight: 700, marginTop: out.length ? 7 : 0, marginBottom: 2, color: c.text }}>{inline(t.replace(/^#{1,4}\s+/, ''))}</div>); return; }
+    if (/^#+\s*$/.test(t)) return;
+    if (t === '') { out.push(<div key={out.length} style={{ height: 6 }} />); return; }
+    out.push(<div key={out.length} style={{ marginBottom: 2 }}>{inline(t)}</div>);
   });
+  flushTable();
   flush();
   return <>{out}</>;
 }
@@ -102,19 +126,23 @@ function ScoreBadge({ score, grade }: { score: number; grade: string }) {
 }
 
 // ── Main Component ──
-export default function FluxAIPanel({
-  prompt, setPrompt, onSend, loading, result, error,
-  messages, onMessagesChange, currentDesign, backendUrl = 'http://localhost:8000'
+export default React.memo(function FluxAIPanel({
+  prompt, setPrompt, onSend, onSendWithText, loading, result, error,
+  messages: _messages, onMessagesChange, currentDesign, backendUrl = 'http://localhost:8000'
 }: FluxAIPanelProps) {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const [localMessages, setLocalMessages] = useState<ChatMessage[]>(messages || []);
+  const [localMessages, setLocalMessages] = useState<ChatMessage[]>(_messages || []);
   const [showExamples, setShowExamples] = useState(true);
   const [isTyping, setIsTyping] = useState(false);
+  const [sessionId, setSessionId] = useState<string | null>(null);
 
+  // Sync from parent messages prop
   useEffect(() => {
-    if (messages) setLocalMessages(messages);
-  }, [messages]);
+    if (_messages && _messages.length > 0) {
+      setLocalMessages(_messages);
+    }
+  }, [_messages]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -124,27 +152,89 @@ export default function FluxAIPanel({
     const updated = [...localMessages, msg];
     setLocalMessages(updated);
     onMessagesChange?.(updated);
-  }, [localMessages, onMessagesChange]);
+  }, [localMessages, setLocalMessages, onMessagesChange]);
 
-  // Send message to copilot API
+  // Detect if user is requesting circuit design/generation (not Q&A)
+  const isDesignPrompt = useCallback((text: string): boolean => {
+    const lower = text.toLowerCase();
+    const designKeywords = [
+      'design', 'generate', 'build', 'create', 'make', 'বানাও', 'তৈরি', 'ডিজাইন',
+      'circuit', 'সার্কিট', 'led', 'drone', 'robot', 'sensor', 'pcb',
+      'add', 'remove', 'change', 'replace', 'swap', 'fix', 'edit', 'modify',
+      'যোগ', 'যোগ করো', 'বাদ', 'পরিবর্তন', 'পরিবর্তন করো',
+    ];
+    return designKeywords.some(k => lower.includes(k));
+  }, []);
+
+  // Send message — route to appropriate API based on prompt type
   const sendToCopilot = useCallback(async (text: string) => {
     const userMsg: ChatMessage = { role: 'user', content: text, timestamp: Date.now() };
     addMessage(userMsg);
     setShowExamples(false);
     setIsTyping(true);
 
+    // Check if this is a design/generate request
+    if (isDesignPrompt(text)) {
+      // Delegate to parent (design.tsx) which handles v2/v3 generation.
+      // This avoids double-generation (FluxAIPanel + parent both firing).
+      if (onSend) {
+        if (setPrompt) setPrompt(text);
+        await new Promise(r => setTimeout(r, 50));
+        onSend();
+      } else {
+        try {
+          const response = await fetch(`${backendUrl}/api/v3/generate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt: text }),
+          });
+          if (response.ok) {
+            const data = await response.json();
+            const compCount = data.components?.length || 0;
+            const edgeCount = data.connection_graph?.length || 0;
+            addMessage({
+              role: 'assistant',
+              content: `✅ **Design generated!** ${compCount} components, ${edgeCount} connections.`,
+              timestamp: Date.now(), type: 'circuit', data,
+            });
+          } else {
+            addMessage({
+              role: 'assistant', timestamp: Date.now(), type: 'text',
+              content: `⚠️ Server error: ${response.statusText}`,
+            });
+          }
+        } catch (err) {
+          addMessage({
+            role: 'assistant', timestamp: Date.now(), type: 'text',
+            content: `⚠️ ${err instanceof Error ? err.message : 'Generation failed'}`,
+          });
+        }
+      }
+      setIsTyping(false);
+      return;
+    }
+
+    // Otherwise: use v3 copilot for Q&A
     try {
+      const body: any = {
+        message: text,
+        context: currentDesign,
+      };
+      // Pass session ID for conversation continuity
+      if (sessionId) body.session_id = sessionId;
+
       const response = await fetch(`${backendUrl}/api/v3/copilot`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: text,
-          context: currentDesign,
-        }),
+        body: JSON.stringify(body),
       });
 
       if (response.ok) {
         const data = await response.json();
+        // Store session ID for follow-up messages
+        if (data.session_id && !sessionId) {
+          setSessionId(data.session_id);
+        }
         const assistantMsg: ChatMessage = {
           role: 'assistant',
           content: data.message || data.content || 'I processed your request.',
@@ -168,7 +258,7 @@ export default function FluxAIPanel({
     } finally {
       setIsTyping(false);
     }
-  }, [currentDesign, backendUrl, addMessage]);
+  }, [currentDesign, backendUrl, addMessage, onSend, isDesignPrompt, setPrompt, sessionId]);
 
   // ── Browser-Use API Calls ──
   
@@ -292,10 +382,9 @@ export default function FluxAIPanel({
     }
   }, [backendUrl, addMessage]);
 
-  // Quick action handler
-  const handleQuickAction = useCallback((action: typeof QUICK_ACTIONS[0]) => {
+  // Quick action handler with v3 API integration
+  const handleQuickAction = useCallback(async (action: typeof QUICK_ACTIONS[0]) => {
     if (action.browser) {
-      // Browser-use actions need a part number — ask user
       const partNumber = window.prompt(`Enter part number for "${action.label}":`);
       if (!partNumber) return;
       switch (action.action) {
@@ -304,10 +393,79 @@ export default function FluxAIPanel({
         case 'datasheet': browserDatasheet(partNumber); break;
         case 'stock': browserCheckStock(partNumber); break;
       }
+      return;
+    }
+
+    // Use v3 API endpoints for smart actions
+    const v3Action = async (endpoint: string, body: any) => {
+      addMessage({ role: 'user', content: action.label, timestamp: Date.now() });
+      setIsTyping(true);
+      try {
+        const res = await fetch(`${backendUrl}${endpoint}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        let content = '';
+        switch (action.action) {
+          case 'review': {
+            const issues = data.issues || [];
+            const warnings = data.warnings || [];
+            content = `**Design Review:**\n\n${data.summary || `${issues.length} issue(s), ${warnings.length} warning(s)`}\n\n${issues.map((i: any) => `❌ **${i.severity}**: ${i.message}`).join('\n')}\n${warnings.map((w: any) => `⚠️ ${w.message}`).join('\n')}`;
+            break;
+          }
+          case 'score': {
+            const s = data.overall_score || data.score || 0;
+            const g = s >= 90 ? 'A' : s >= 75 ? 'B' : s >= 60 ? 'C' : 'D';
+            content = `**Design Score:**\n\n<score badge="${g} (${s}/100)">\n\n${data.summary || ''}\n\n${(data.issues || []).map((i: any) => `⚠️ ${i.message}`).join('\n')}`;
+            break;
+          }
+          case 'optimize': {
+            content = `**Optimization Suggestions:**\n\n${(data.suggestions || []).map((s: any, i: number) => `${i+1}. ${s}`).join('\n')}\n\n${data.cost_savings ? `💰 Estimated savings: $${data.cost_savings}` : ''}`;
+            break;
+          }
+          case 'route': {
+            content = `**Auto-Routing Results:**\n\nTraces: ${data.traces_count || 0}\nVias: ${data.vias_count || 0}\n${data.warnings?.length ? `⚠️ ${data.warnings.join('\n')}` : '✅ Routing complete'}`;
+            break;
+          }
+          case 'parts': {
+            const results = data.results || [];
+            content = `**Component Suggestions:**\n\n${results.slice(0, 8).map((r: any, i: number) => `${i+1}. **${r.name || r.part_number}** — ${r.description || ''} ${r.price ? `\$${r.price}` : ''}`).join('\n')}`;
+            break;
+          }
+          default:
+            content = data.message || data.content || 'Action completed.';
+        }
+        addMessage({ role: 'assistant', content, timestamp: Date.now(), type: 'text' });
+      } catch {
+        sendToCopilot(action.prompt);
+      } finally {
+        setIsTyping(false);
+      }
+    };
+
+    const design = currentDesign || {};
+    const endpoints: Record<string, string> = {
+      review: '/api/v3/design-validate',
+      optimize: '/api/v3/optimize',
+      score: '/api/v3/design-score',
+      route: '/api/v3/auto-route',
+      parts: '/api/v3/component-search',
+    };
+    const bodies: Record<string, any> = {
+      review: { design, components: design.components || [] },
+      optimize: { design, goals: ['minimize_cost', 'maximize_reliability'] },
+      score: { design, components: design.components || [] },
+      route: { design, constraints: { layers: 2 } },
+      parts: { query: 'microcontroller', category: '' },
+    };
+
+    if (endpoints[action.action]) {
+      await v3Action(endpoints[action.action], bodies[action.action]);
     } else {
       sendToCopilot(action.prompt);
     }
-  }, [sendToCopilot, browserSearch, browserPriceCompare, browserDatasheet, browserCheckStock]);
+  }, [sendToCopilot, browserSearch, browserPriceCompare, browserDatasheet, browserCheckStock, backendUrl, currentDesign, addMessage]);
 
   // Example prompt handler
   const handleExample = useCallback((example: typeof EXAMPLE_PROMPTS[0]) => {
@@ -351,12 +509,31 @@ export default function FluxAIPanel({
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span style={{ fontSize: 18 }}>🤖</span>
           <span style={{ fontWeight: 600, color: c.text, fontSize: 13 }}>Circuit AI Copilot</span>
+          {sessionId && (
+            <span style={{ fontSize: 9, color: c.textMuted, background: c.bg3, padding: '1px 5px', borderRadius: 3 }}>
+              #{sessionId}
+            </span>
+          )}
         </div>
-        <div style={{
-          width: 8, height: 8, borderRadius: '50%',
-          background: '#4caf50',
-          boxShadow: '0 0 6px #4caf5066',
-        }} />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {sessionId && (
+            <button
+              onClick={() => { setSessionId(null); setLocalMessages([]); onMessagesChange?.([]); setShowExamples(true); }}
+              title="New conversation"
+              style={{
+                background: 'none', border: `1px solid ${c.border}`, borderRadius: 4,
+                padding: '2px 6px', fontSize: 10, color: c.textMuted, cursor: 'pointer',
+              }}
+            >
+              ✕ New
+            </button>
+          )}
+          <div style={{
+            width: 8, height: 8, borderRadius: '50%',
+            background: '#4caf50',
+            boxShadow: '0 0 6px #4caf5066',
+          }} />
+        </div>
       </div>
 
       {/* ── Messages Area ── */}
@@ -590,7 +767,7 @@ export default function FluxAIPanel({
       `}</style>
     </div>
   );
-}
+});
 
 // ── Local fallback response generator ──
 function generateLocalResponse(text: string, design: any): string {

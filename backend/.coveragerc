@@ -1,0 +1,22 @@
+[run]
+source = app
+omit =
+    app/services/browser_use_service.py
+    app/services/ai_client.py
+    */tests/*
+    */__pycache__/*
+
+[report]
+exclude_lines =
+    pragma: no cover
+    def __repr__
+    if __name__ == "__main__"
+    raise NotImplementedError
+    pass
+    \.\.\.
+show_missing = true
+precision = 2
+fail_under = 0
+
+[html]
+directory = htmlcov

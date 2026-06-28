@@ -7,66 +7,110 @@ from typing import Optional
 from app.models.circuit import CircuitJSON
 
 
+def _xml_escape(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
 def generate_kicad_netlist(circuit: CircuitJSON) -> str:
-    """Generate a KiCad-compatible netlist (XML format) from circuit JSON.
-    
+    """Generate a KiCad 6+/7-compatible netlist (XML format) from circuit JSON.
+
     This produces a netlist that can be imported into KiCad's PCB editor
-    to establish connectivity before manual routing.
+    to establish connectivity before manual routing.  Conforms to KiCad's
+    netlist XSD (version E) — includes <libparts> and <libraries> sections
+    that KiCad requires on import.
     """
     if isinstance(circuit, dict):
         circuit = CircuitJSON(**circuit)
-    
+
     lines = []
     lines.append('<?xml version="1.0" encoding="UTF-8"?>')
-    lines.append('<export version="D">')
+    lines.append('<export version="E">')
     lines.append('  <design>')
-    lines.append(f'    <source>{circuit.title or "CircuitAI_Export"}.sch</source>')
+    lines.append(f'    <source>{_xml_escape(circuit.title or "CircuitAI_Export")}.sch</source>')
     lines.append(f'    <date>{datetime.now().strftime("%Y-%m-%d")}</date>')
     lines.append(f'    <tool>Circuit AI v2.0</tool>')
     lines.append('  </design>')
     lines.append('  <components>')
-    
+
     for comp in circuit.components:
         ref = comp.ref or "U?"
         part = comp.part_name or "UNKNOWN"
-        footprint = comp.footprint or "N/A"
+        footprint = comp.footprint or ""
         value = comp.value or part
-        lines.append(f'    <comp ref="{ref}">')
-        lines.append(f'      <value>{value}</value>')
-        lines.append(f'      <footprint>{footprint}</footprint>')
+        tstamp = format(hash(ref + part) & 0xFFFFFFFF, "08X")
+        datasheet = getattr(comp, "datasheet", "") or ""
+        lines.append(f'    <comp ref="{_xml_escape(ref)}">')
+        lines.append(f'      <tstamp>{tstamp}</tstamp>')
+        lines.append(f'      <value>{_xml_escape(value)}</value>')
+        lines.append(f'      <footprint>{_xml_escape(footprint)}</footprint>')
+        lines.append(f'      <datasheet>{_xml_escape(datasheet)}</datasheet>')
         lines.append(f'      <fields>')
-        lines.append(f'        <field name="PartNumber">{part}</field>')
-        manufacturer = getattr(comp, 'manufacturer', None)
+        lines.append(f'        <field name="PartNumber">{_xml_escape(part)}</field>')
+        manufacturer = getattr(comp, "manufacturer", None)
         if manufacturer:
-            lines.append(f'        <field name="Manufacturer">{manufacturer}</field>')
+            lines.append(f'        <field name="Manufacturer">{_xml_escape(manufacturer)}</field>')
         lines.append(f'      </fields>')
         lines.append(f'    </comp>')
-    
+
     lines.append('  </components>')
+    lines.append('  <libparts>')
+
+    seen_parts: set[str] = set()
+    for comp in circuit.components:
+        part = comp.part_name or "UNKNOWN"
+        if part in seen_parts:
+            continue
+        seen_parts.add(part)
+        lines.append(f'    <libpart lib="CircuitAI" part="{_xml_escape(part)}">')
+        lines.append(f'      <description>{_xml_escape(getattr(comp, "description", "") or "")}</description>')
+        lines.append(f'      <footprint>{_xml_escape(comp.footprint or "")}</footprint>')
+        fields = [("PartNumber", part)]
+        manufacturer = getattr(comp, "manufacturer", None)
+        if manufacturer:
+            fields.append(("Manufacturer", manufacturer))
+        for fn, fv in fields:
+            lines.append(f'      <field name="{_xml_escape(fn)}">{_xml_escape(fv)}</field>')
+        for conn in (circuit.connections or []):
+            pin = None
+            if (getattr(conn, "from_ref", "") == part or getattr(conn, "from_ref", "") == comp.ref):
+                pin = getattr(conn, "from_pin", "")
+            if (getattr(conn, "to_ref", "") == part or getattr(conn, "to_ref", "") == comp.ref):
+                pin = getattr(conn, "to_pin", "")
+            if pin and pin not in {p.split('"')[1] for p in lines if "<pin" in p}:
+                lines.append(f'      <pin num="{_xml_escape(pin)}" name="{_xml_escape(pin)}" type="passive"/>')
+        lines.append(f'    </libpart>')
+
+    lines.append('  </libparts>')
+    lines.append('  <libraries>')
+    lines.append('    <library logical="CircuitAI">')
+    lines.append('      <uri>${KICAD_SYMBOL_DIR}/CircuitAI.kicad_sym</uri>')
+    lines.append('    </library>')
+    lines.append('  </libraries>')
     lines.append('  <nets>')
-    
-    # Group connections by signal/net_name to form nets
+
     nets = defaultdict(list)
     for conn in (circuit.connections or []):
         signal = conn.signal or conn.net_name or "UNNAMED"
         nets[signal].append(conn)
-    
+
     net_num = 1
     for signal, connections in nets.items():
-        lines.append(f'    <net code="{net_num}" name="{signal}">')
+        bul = '<![CDATA[' if any(c in signal for c in '<>&"') else ''
+        eul = ']]>' if bul else ''
+        lines.append(f'    <net code="{net_num}" name="{bul}{_xml_escape(signal)}{eul}">')
         for conn in connections:
-            from_ref = getattr(conn, 'from_ref', '') or getattr(conn, 'from_comp', '')
-            from_pin = getattr(conn, 'from_pin', '')
-            to_ref = getattr(conn, 'to_ref', '') or getattr(conn, 'to_comp', '')
-            to_pin = getattr(conn, 'to_pin', '')
-            lines.append(f'      <node ref="{from_ref}" pin="{from_pin}"/>')
-            lines.append(f'      <node ref="{to_ref}" pin="{to_pin}"/>')
+            from_ref = conn.from_ref or ""
+            from_pin = conn.from_pin or ""
+            to_ref = conn.to_ref or ""
+            to_pin = conn.to_pin or ""
+            lines.append(f'      <node ref="{_xml_escape(from_ref)}" pin="{_xml_escape(from_pin)}"/>')
+            lines.append(f'      <node ref="{_xml_escape(to_ref)}" pin="{_xml_escape(to_pin)}"/>')
         lines.append('    </net>')
         net_num += 1
-    
+
     lines.append('  </nets>')
     lines.append('</export>')
-    
+
     return '\n'.join(lines)
 
 

@@ -1,0 +1,120 @@
+name: Nightly Full Suite
+
+on:
+  schedule:
+    - cron: "0 2 * * *"  # 2 AM UTC daily
+  workflow_dispatch:
+
+env:
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION: "20"
+
+jobs:
+  # ─── Backend: Full suite including slow integration tests ──────
+  backend-full:
+    name: Backend Full Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ./backend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest-cov
+
+      - name: Run full test suite with coverage
+        run: |
+          PYTHONPATH=. pytest -v --tb=short \
+            --cov=app --cov-report=xml --cov-report=html \
+            --junitxml=nightly-report.xml
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY || '' }}
+          PYTEST_CURRENT_TEST: "1"
+
+      - name: Upload coverage
+        if: always()
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./backend/coverage.xml
+          flags: nightly-backend
+          fail_ci_if_error: false
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-backend
+          path: |
+            backend/nightly-report.xml
+            backend/htmlcov/
+          retention-days: 30
+
+  # ─── Frontend: Full test suite + build ──────────────────────────
+  frontend-full:
+    name: Frontend Full Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ./frontend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests with coverage
+        run: npx vitest run --coverage
+        env:
+          CI: true
+
+      - name: Build (typecheck)
+        run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: 1
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-frontend-coverage
+          path: frontend/coverage/
+          retention-days: 30
+
+  # ─── Summary ───────────────────────────────────────────────────
+  summary:
+    name: Nightly Summary
+    runs-on: ubuntu-latest
+    needs: [backend-full, frontend-full]
+    if: always()
+
+    steps:
+      - name: Report status
+        run: |
+          echo "Backend: ${{ needs.backend-full.result }}"
+          echo "Frontend: ${{ needs.frontend-full.result }}"
+          if [ "${{ needs.backend-full.result }}" != "success" ] || [ "${{ needs.frontend-full.result }}" != "success" ]; then
+            echo "::error::Nightly build has failures"
+            exit 1
+          fi

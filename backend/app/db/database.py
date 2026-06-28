@@ -158,6 +158,24 @@ async def init_db():
             )
         """)
 
+        # Project templates (pre-defined component sets for common projects)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS project_templates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                name_bn TEXT,
+                category TEXT NOT NULL,
+                description TEXT,
+                description_bn TEXT,
+                keywords TEXT,
+                recommended_components TEXT,
+                typical_connections TEXT,
+                complexity TEXT DEFAULT 'medium',
+                estimated_time_sec INTEGER DEFAULT 30,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
         # Create indexes
         await db.execute("CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_designs_project ON designs(project_id)")

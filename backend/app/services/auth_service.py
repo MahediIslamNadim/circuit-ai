@@ -2,15 +2,38 @@
 import sqlite3
 import os
 import uuid
+import secrets
+import logging
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 import bcrypt
 from jose import jwt, JWTError
 
+logger = logging.getLogger(__name__)
+
 # ── Configuration ──────────────────────────────────────────────────────────
 
-SECRET_KEY = "circuit-ai-secret-key-change-in-production"
+_SECRET_KEY_ENV = "JWT_SECRET"
+
+def _get_secret_key() -> str:
+    key = os.environ.get(_SECRET_KEY_ENV)
+    if key and key != "circuit-ai-secret-key-change-in-production":
+        return key
+    if key == "circuit-ai-secret-key-change-in-production":
+        logger.warning(
+            "JWT_SECRET is set to the default insecure value! "
+            "Generate a strong secret: python -c \"import secrets; print(secrets.token_hex(32))\""
+        )
+    generated = secrets.token_hex(32)
+    logger.warning(
+        "JWT_SECRET environment variable not set. "
+        "Generated a temporary secret — tokens will be invalidated on restart. "
+        "Set JWT_SECRET in .env for persistent sessions."
+    )
+    return generated
+
+SECRET_KEY = _get_secret_key()
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_DAYS = 30
 

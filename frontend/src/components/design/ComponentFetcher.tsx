@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import { c, FONT_SANS, FONT_MONO } from "../../theme";
+import { refPrefix } from "./doc";
 import { buildSymbol } from "./symbols";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -16,14 +17,13 @@ const catColor = (cat?: string) => CAT_COLOR[(cat || "").toLowerCase()] || c.tex
 const SOURCE_META: Record<string, { label: string; color: string }> = {
   cache: { label: "● Cached", color: c.green },
   ai: { label: "✦ AI Fetched", color: c.purple },
+  online: { label: "🌐 Online", color: c.blue },
+  alternative: { label: "⇄ Alternative", color: c.yellow },
   offline: { label: "○ Offline", color: c.orange },
+  not_found: { label: "∅ Not Found", color: c.red },
 };
 
-const REF_PREFIX: Record<string, string> = {
-  led: "D", diode: "D", mosfet: "Q", capacitor: "C", resistor: "R",
-  crystal: "Y", connector: "J", buzzer: "LS",
-};
-const refFor = (cat?: string) => `${REF_PREFIX[(cat || "").toLowerCase()] || "U"}1`;
+
 
 interface Pinout { pin?: string; name?: string; type?: string }
 
@@ -167,7 +167,27 @@ export default function ComponentFetcher({ open, onClose, onAdd }: Props) {
   const price = comp?.price != null && comp.price > 0 ? `$${comp.price.toFixed(2)}` : "—";
   const src = comp?.source ? SOURCE_META[comp.source] : null;
 
-  const addSingle = useCallback(() => { if (comp && onAdd) onAdd(toSchematicComp(comp)); }, [comp, onAdd]);
+  const [onlineFetching, setOnlineFetching] = useState(false);
+  const [onlineResult, setOnlineResult] = useState<FetchedComponent | null>(null);
+
+  const tryOnlineFetch = useCallback(async (pn: string) => {
+    setOnlineFetching(true);
+    setOnlineResult(null);
+    try {
+      const res = await fetch(`${API_URL}/api/v2/components/${encodeURIComponent(pn)}/resolve`);
+      const data = await res.json();
+      if (data.component && data.component.found) {
+        setOnlineResult(data.component);
+      }
+    } catch { /* ignore */ } finally {
+      setOnlineFetching(false);
+    }
+  }, []);
+
+  const addSingle = useCallback(() => {
+    const target = onlineResult || comp;
+    if (target && onAdd) onAdd(toSchematicComp(target));
+  }, [comp, onlineResult, onAdd]);
 
   return (
     <>
@@ -281,6 +301,51 @@ export default function ComponentFetcher({ open, onClose, onAdd }: Props) {
                     {comp.manufacturer && <div style={{ fontSize: 12, color: c.textMuted, marginTop: 3 }}>{comp.manufacturer}</div>}
                     {comp.description && <div style={{ fontSize: 12.5, color: c.text2, marginTop: 8, lineHeight: 1.5 }}>{comp.description}</div>}
                   </div>
+
+                  {/* Not Found: try online download */}
+                  {comp.source === "not_found" && (
+                    <div style={{ background: c.redGlow, border: `1px solid ${c.red}55`, borderRadius: 10, padding: "14px 16px" }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600, color: c.red, marginBottom: 8 }}>⚠ Component not found in any local source</div>
+                      <div style={{ fontSize: 11.5, color: c.textMuted, marginBottom: 10, lineHeight: 1.5 }}>
+                        This part is not in our database, AI catalog, or offline cache. Try downloading it from online distributors.
+                      </div>
+                      <button
+                        onClick={() => tryOnlineFetch(comp.part_number)}
+                        disabled={onlineFetching}
+                        style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, border: "none", borderRadius: 8, padding: "10px", background: `linear-gradient(135deg, ${c.blue}, ${c.cyan})`, color: "#fff", fontSize: 12.5, fontWeight: 700, cursor: onlineFetching ? "default" : "pointer", width: "100%" }}
+                      >
+                        {onlineFetching ? (
+                          <><span style={{ width: 14, height: 14, border: "2px solid rgba(255,255,255,0.3)", borderTopColor: "#fff", borderRadius: "50%", animation: "spin 0.8s linear infinite", display: "inline-block" }} /> Downloading…</>
+                        ) : (
+                          <>🌐 Download from Online (Octopart / LCSC)</>
+                        )}
+                      </button>
+                      {onlineResult && (
+                        <div style={{ marginTop: 10, background: c.bg3, border: `1px solid ${c.green}55`, borderRadius: 8, padding: "10px 12px" }}>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: c.green, marginBottom: 4 }}>✓ Found: {onlineResult.part_number}</div>
+                          <div style={{ fontSize: 11, color: c.text2, lineHeight: 1.4 }}>{onlineResult.description || "—"}</div>
+                          {onlineResult.manufacturer && <div style={{ fontSize: 10.5, color: c.textMuted, marginTop: 3 }}>by {onlineResult.manufacturer}</div>}
+                          {onAdd && (
+                            <button onClick={() => onAdd(toSchematicComp(onlineResult))} style={{ marginTop: 8, padding: "6px 14px", border: `1px solid ${c.green}55`, borderRadius: 6, background: c.greenGlow, color: c.green, fontSize: 11.5, fontWeight: 700, cursor: "pointer" }}>
+                              ＋ Add {onlineResult.part_number} to Schematic
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Alternative suggestion (when source is "alternative") */}
+                  {comp.source === "alternative" && alternatives.length > 0 && (
+                    <div style={{ background: `${c.yellow}10`, border: `1px solid ${c.yellow}55`, borderRadius: 10, padding: "14px 16px" }}>
+                      <div style={{ fontSize: 12, fontWeight: 600, color: c.yellow, marginBottom: 8 }}>⇄ Showing best alternative — original part not available</div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                        {alternatives.slice(0, 5).map((a) => (
+                          <button key={a} onClick={() => { setQuery(a); fetchPart(a); }} style={{ background: c.purpleGlow, border: `1px solid ${c.purple}55`, borderRadius: 6, padding: "4px 10px", color: c.purple, fontSize: 11, fontFamily: FONT_MONO, cursor: "pointer" }}>{a} ↗</button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Schematic symbol preview */}
                   <Section title="Schematic Symbol">
@@ -429,7 +494,7 @@ function SymbolPreview({ comp }: { comp: FetchedComponent }) {
     const cat = (comp.category || "other").toLowerCase();
     const pins = symbolPinNames(comp);
     const sym = buildSymbol({
-      ref: refFor(cat),
+      ref: `${refPrefix(cat)}1`,
       partNumber: comp.part_number,
       category: cat,
       value: comp.value || comp.part_number,
