@@ -12,8 +12,14 @@ htmlcov/
 
 # Secrets / env
 .env
+.env.*
+!.env.example
 backend/.env
-frontend/.env.local
+backend/.env.*
+!backend/.env.example
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
 
 # Databases
 *.db
@@ -25,6 +31,7 @@ backend/data/*.db*
 node_modules/
 frontend/.next/
 frontend/out/
+backend/.next/
 *.tsbuildinfo
 frontend/coverage/
 
@@ -32,6 +39,9 @@ frontend/coverage/
 *.log
 *:Zone.Identifier
 .DS_Store
+Thumbs.db
 
-# Claude
+# IDE & Local Agent Config
+.vscode/
+.idea/
 .claude/
