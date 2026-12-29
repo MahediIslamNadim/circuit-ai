@@ -1,4 +1,4 @@
-"""Authentication service — SQLite-based user management with JWT tokens."""
+"""Authentication service — SQLite-based user management with JWT tokens & revocation."""
 import sqlite3
 import os
 import uuid
@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 # ── Configuration ──────────────────────────────────────────────────────────
 
 _SECRET_KEY_ENV = "JWT_SECRET"
+
 
 def _get_secret_key() -> str:
     key = os.environ.get(_SECRET_KEY_ENV)
@@ -33,11 +34,13 @@ def _get_secret_key() -> str:
     )
     return generated
 
+
 SECRET_KEY = _get_secret_key()
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_DAYS = 30
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "auth.db")
+
 
 # bcrypt only hashes the first 72 bytes of a password; truncate explicitly so
 # long passwords don't raise (bcrypt 4.x rejects secrets > 72 bytes).
@@ -61,6 +64,14 @@ def _get_conn() -> sqlite3.Connection:
             hashed_password TEXT NOT NULL,
             tier TEXT NOT NULL DEFAULT 'free',
             created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS revoked_tokens (
+            jti TEXT PRIMARY KEY,
+            expires_at TEXT NOT NULL
         )
         """
     )
@@ -98,7 +109,7 @@ def _verify_password(plain_password: str, hashed_password: str) -> bool:
 
 def _create_access_token(user_id: str) -> str:
     expire = datetime.now(timezone.utc) + timedelta(days=ACCESS_TOKEN_EXPIRE_DAYS)
-    payload = {"sub": user_id, "exp": expire}
+    payload = {"sub": user_id, "jti": str(uuid.uuid4()), "exp": expire}
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
@@ -111,10 +122,53 @@ def decode_token(token: str) -> Optional[dict]:
         return None
 
 
-def get_user_from_token(token: str) -> Optional[UserProfile]:
-    """Validate token and return the corresponding UserProfile, or None."""
+def revoke_token(token: str) -> bool:
+    """Revoke a JWT token server-side by storing its jti until expiration."""
     payload = decode_token(token)
     if payload is None:
+        return False
+    jti = payload.get("jti")
+    if not jti:
+        return False
+
+    exp = payload.get("exp")
+    if isinstance(exp, (int, float)):
+        expires_at = datetime.fromtimestamp(exp, tz=timezone.utc).isoformat()
+    else:
+        expires_at = (datetime.now(timezone.utc) + timedelta(days=ACCESS_TOKEN_EXPIRE_DAYS)).isoformat()
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn = _get_conn()
+    try:
+        conn.execute("DELETE FROM revoked_tokens WHERE expires_at < ?", (now_iso,))
+        conn.execute(
+            "INSERT OR IGNORE INTO revoked_tokens (jti, expires_at) VALUES (?, ?)",
+            (jti, expires_at),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def is_token_revoked(jti: Optional[str]) -> bool:
+    """Return True if the given token jti has been revoked."""
+    if not jti:
+        return False
+    conn = _get_conn()
+    try:
+        row = conn.execute("SELECT 1 FROM revoked_tokens WHERE jti = ?", (jti,)).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def get_user_from_token(token: str) -> Optional[UserProfile]:
+    """Validate token (including revocation check) and return UserProfile, or None."""
+    payload = decode_token(token)
+    if payload is None:
+        return None
+    if is_token_revoked(payload.get("jti")):
         return None
     user_id = payload.get("sub")
     if user_id is None:

@@ -11,10 +11,18 @@ from app.services.harness.service import init_harness_db
 from db import init_db
 from app.services.component_engine import seed_components
 from app.middleware.rate_limit import RateLimitMiddleware
+from app.middleware.security_headers import SecurityHeadersMiddleware
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_SECRET = "circuit-ai-secret-key-change-in-production"
+
+
+def _get_cors_origins() -> list[str]:
+    raw = os.environ.get("CORS_ORIGINS", "")
+    if raw.strip():
+        return [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return ["http://localhost:3000", "http://127.0.0.1:3000"]
 
 
 @asynccontextmanager
@@ -55,11 +63,13 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=_get_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.add_middleware(SecurityHeadersMiddleware)
 
 # Rate limit: 30 requests per minute per IP (disabled in test mode)
 _rate_limit = 1000 if os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules else 30
