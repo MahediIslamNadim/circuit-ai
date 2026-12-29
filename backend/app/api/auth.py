@@ -1,7 +1,7 @@
 """Authentication API endpoints — signup, login, me, logout."""
 from fastapi import APIRouter, HTTPException, Depends, Request
 from pydantic import BaseModel
-from app.services.auth_service import signup, login, get_user_from_token
+from app.services.auth_service import signup, login, get_user_from_token, revoke_token
 
 router = APIRouter()
 
@@ -21,11 +21,18 @@ class LoginRequest(BaseModel):
 
 # ── Dependency: extract current user from Bearer token ─────────────────────
 
-async def get_current_user(request: Request):
+def _extract_bearer_token(request: Request) -> str:
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing or invalid authorization header")
-    token = auth_header[7:]  # strip "Bearer "
+    token = auth_header[7:].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Missing or invalid authorization header")
+    return token
+
+
+async def get_current_user(request: Request):
+    token = _extract_bearer_token(request)
     user = get_user_from_token(token)
     if user is None:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
@@ -37,9 +44,12 @@ async def get_current_user(request: Request):
 @router.post("/auth/signup")
 async def auth_signup(body: AuthRequest):
     """Register a new user and return an access token."""
-    if not body.email or not body.password:
+    email = body.email.strip()
+    if not email or not body.password.strip():
         raise HTTPException(status_code=400, detail="Email and password are required")
-    result = signup(email=body.email, password=body.password, name=body.name)
+    if "@" not in email or any(ch.isspace() for ch in email):
+        raise HTTPException(status_code=400, detail="Invalid email format")
+    result = signup(email=email, password=body.password, name=body.name)
     if result is None:
         raise HTTPException(status_code=409, detail="Email already registered")
     return {"access_token": result["access_token"], "user": result["user"]}
@@ -48,7 +58,7 @@ async def auth_signup(body: AuthRequest):
 @router.post("/auth/login")
 async def auth_login(body: LoginRequest):
     """Authenticate and return an access token."""
-    if not body.email or not body.password:
+    if not body.email.strip() or not body.password:
         raise HTTPException(status_code=400, detail="Email and password are required")
     result = login(email=body.email, password=body.password)
     if result is None:
@@ -63,9 +73,8 @@ async def auth_me(user=Depends(get_current_user)):
 
 
 @router.post("/auth/logout")
-async def auth_logout(user=Depends(get_current_user)):
-    """
-    Client-side logout. Token is discarded by the client.
-    Returns success so the client can clear localStorage.
-    """
+async def auth_logout(request: Request, user=Depends(get_current_user)):
+    """Revoke the caller's access token server-side and return logout confirmation."""
+    token = _extract_bearer_token(request)
+    revoke_token(token)
     return {"success": True, "message": "Logged out successfully"}
