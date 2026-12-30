@@ -47,6 +47,14 @@ TRACE_WIDTH = 0.25  # mm
 PAD_MASK_SWELL = 0.05  # mm mask enlargement over pad
 
 
+def _safe_filename_base(title: Optional[str], max_len: int = 80) -> str:
+    """Return a filesystem- and HTTP-header-safe filename stem."""
+    raw = str(title) if title is not None else "circuit"
+    cleaned = "".join(c if c.isalnum() or c in "-_" else "_" for c in raw).strip("._-")
+    cleaned = cleaned[:max_len].strip("._-")
+    return cleaned or "circuit"
+
+
 def _get_pads(footprint: Optional[str]) -> list[dict]:
     if footprint and footprint in FOOTPRINT_PADS:
         return FOOTPRINT_PADS[footprint]
@@ -81,7 +89,7 @@ def _position_components(components: list, max_cols: int = 4, grid_x: float = 0.
         row = idx // max_cols
         cx = grid_x + col * col_width
         cy = grid_y - row * row_height
-        fp = comp.get("footprint", "")
+        fp = comp.get("footprint") or ""
         if "LQFP" in fp: ow, oh = 10.0, 10.0
         elif "QFN" in fp: ow, oh = 7.0, 7.0
         elif fp in ("0805", "0603"): ow, oh = 2.5, 1.5
@@ -324,10 +332,9 @@ def generate_gerber(circuit_json: dict) -> dict:
         "filename_base": str,
     }
     """
-    title = circuit_json.get("title", "circuit")
     components = circuit_json.get("components", [])
     connections = circuit_json.get("connections", [])
-    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in title).strip("_") or "circuit"
+    safe_name = _safe_filename_base(circuit_json.get("title"))
 
     positions = _position_components(components)
 
@@ -351,5 +358,5 @@ def generate_drill(circuit_json: dict) -> dict:
     components = circuit_json.get("components", [])
     positions = _position_components(components)
     content = _gen_drill(components, positions)
-    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in circuit_json.get("title", "circuit")).strip("_") or "circuit"
+    safe_name = _safe_filename_base(circuit_json.get("title"))
     return {"drill_content": content, "filename": f"{safe_name}.drl"}
