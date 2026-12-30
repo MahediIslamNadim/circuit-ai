@@ -23,7 +23,9 @@ async def get_current_user(request: Request):
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing or invalid authorization header")
-    token = auth_header[7:]
+    token = auth_header[7:].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Missing or invalid authorization header")
     user = get_user_from_token(token)
     if user is None:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
@@ -43,7 +45,9 @@ async def get_current_user_optional(request: Request):
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
         return _AnonymousUser()
-    token = auth_header[7:]
+    token = auth_header[7:].strip()
+    if not token:
+        return _AnonymousUser()
     user = get_user_from_token(token)
     if user is None:
         return _AnonymousUser()
@@ -81,11 +85,22 @@ async def get_one_project(project_id: int, user=Depends(get_current_user_optiona
     project = get_project(project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found")
-    # Anonymous users get limited access; logged-in users see only their own
+    owner_id = project.get("user_id") or ""
+    # Anonymous callers may only view limited metadata for anonymous/unowned projects,
+    # never projects owned by authenticated users (prevents IDOR metadata leakage).
     if user.id == "anonymous":
-        # Return project without sensitive fields
-        return {"success": True, "project": {"id": project.get("id"), "title": project.get("name") or project.get("title"), "status": project.get("status"), "created_at": project.get("created_at")}}
-    if project.get("user_id") and project.get("user_id") != user.id:
+        if owner_id not in ("", "anonymous"):
+            raise HTTPException(status_code=403, detail="Not authorized to access this project")
+        return {
+            "success": True,
+            "project": {
+                "id": project.get("id"),
+                "title": project.get("name") or project.get("title"),
+                "status": project.get("status"),
+                "created_at": project.get("created_at"),
+            },
+        }
+    if owner_id != user.id:
         raise HTTPException(status_code=403, detail="Not authorized to access this project")
     return {"success": True, "project": project}
 
@@ -99,7 +114,7 @@ async def remove_project(project_id: int, user=Depends(get_current_user_optional
     # Anonymous users cannot delete projects; logged-in users can only delete their own
     if user.id == "anonymous":
         raise HTTPException(status_code=401, detail="Authentication required to delete projects")
-    if project.get("user_id") and project.get("user_id") != user.id:
+    if (project.get("user_id") or "") != user.id:
         raise HTTPException(status_code=403, detail="Not authorized to delete this project")
     deleted = delete_project(project_id)
     if not deleted:

@@ -1,14 +1,44 @@
 """KiCad export service — generates KiCad-compatible netlist and BOM CSV from circuit JSON."""
 import csv
+import hashlib
 import io
+import re
 from datetime import datetime
 from collections import defaultdict
 from typing import Optional
 from app.models.circuit import CircuitJSON
 
 
-def _xml_escape(s: str) -> str:
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+_SIGNED_VALUE_RE = re.compile(r"^[+-]\d+(?:\.\d+)?\s*[a-zA-Z%°Ωμ]*$")
+
+
+def _xml_escape(s: Optional[str]) -> str:
+    if not s:
+        return ""
+    return (
+        str(s)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+    )
+
+
+def _sanitize_csv_cell(value: object) -> object:
+    """Neutralize spreadsheet formula injection while preserving signed electrical values (e.g. -5V, +3.3V)."""
+    if not isinstance(value, str) or not value:
+        return value
+    first = value[0]
+    if first in ("=", "@", "\t", "\r"):
+        return f"'{value}"
+    if first in ("+", "-") and not _SIGNED_VALUE_RE.match(value.strip()):
+        return f"'{value}"
+    return value
+
+
+def _get_datasheet(comp) -> str:
+    return getattr(comp, "datasheet", None) or getattr(comp, "datasheet_url", None) or ""
 
 
 def generate_kicad_netlist(circuit: CircuitJSON) -> str:
@@ -37,8 +67,8 @@ def generate_kicad_netlist(circuit: CircuitJSON) -> str:
         part = comp.part_name or "UNKNOWN"
         footprint = comp.footprint or ""
         value = comp.value or part
-        tstamp = format(hash(ref + part) & 0xFFFFFFFF, "08X")
-        datasheet = getattr(comp, "datasheet", "") or ""
+        tstamp = hashlib.sha256(f"{ref}:{part}".encode("utf-8")).hexdigest()[:8].upper()
+        datasheet = _get_datasheet(comp)
         lines.append(f'    <comp ref="{_xml_escape(ref)}">')
         lines.append(f'      <tstamp>{tstamp}</tstamp>')
         lines.append(f'      <value>{_xml_escape(value)}</value>')
@@ -55,6 +85,13 @@ def generate_kicad_netlist(circuit: CircuitJSON) -> str:
     lines.append('  </components>')
     lines.append('  <libparts>')
 
+    part_refs: dict[str, set[str]] = defaultdict(set)
+    for comp in circuit.components:
+        part_key = comp.part_name or "UNKNOWN"
+        part_refs[part_key].add(part_key)
+        if comp.ref:
+            part_refs[part_key].add(comp.ref)
+
     seen_parts: set[str] = set()
     for comp in circuit.components:
         part = comp.part_name or "UNKNOWN"
@@ -70,14 +107,18 @@ def generate_kicad_netlist(circuit: CircuitJSON) -> str:
             fields.append(("Manufacturer", manufacturer))
         for fn, fv in fields:
             lines.append(f'      <field name="{_xml_escape(fn)}">{_xml_escape(fv)}</field>')
+        seen_pins: set[str] = set()
+        matching_refs = part_refs[part]
         for conn in (circuit.connections or []):
-            pin = None
-            if (getattr(conn, "from_ref", "") == part or getattr(conn, "from_ref", "") == comp.ref):
-                pin = getattr(conn, "from_pin", "")
-            if (getattr(conn, "to_ref", "") == part or getattr(conn, "to_ref", "") == comp.ref):
-                pin = getattr(conn, "to_pin", "")
-            if pin and pin not in {p.split('"')[1] for p in lines if "<pin" in p}:
-                lines.append(f'      <pin num="{_xml_escape(pin)}" name="{_xml_escape(pin)}" type="passive"/>')
+            candidate_pins: list[str] = []
+            if getattr(conn, "from_ref", "") in matching_refs:
+                candidate_pins.append(getattr(conn, "from_pin", ""))
+            if getattr(conn, "to_ref", "") in matching_refs:
+                candidate_pins.append(getattr(conn, "to_pin", ""))
+            for pin in candidate_pins:
+                if pin and pin not in seen_pins:
+                    seen_pins.add(pin)
+                    lines.append(f'      <pin num="{_xml_escape(pin)}" name="{_xml_escape(pin)}" type="passive"/>')
         lines.append(f'    </libpart>')
 
     lines.append('  </libparts>')
@@ -95,9 +136,7 @@ def generate_kicad_netlist(circuit: CircuitJSON) -> str:
 
     net_num = 1
     for signal, connections in nets.items():
-        bul = '<![CDATA[' if any(c in signal for c in '<>&"') else ''
-        eul = ']]>' if bul else ''
-        lines.append(f'    <net code="{net_num}" name="{bul}{_xml_escape(signal)}{eul}">')
+        lines.append(f'    <net code="{net_num}" name="{_xml_escape(signal)}">')
         for conn in connections:
             from_ref = conn.from_ref or ""
             from_pin = conn.from_pin or ""
@@ -139,8 +178,16 @@ def generate_bom_csv(circuit: CircuitJSON) -> str:
         ref = ", ".join(c.ref for c in comps)
         value = comps[0].value or part_name
         manufacturer = getattr(comps[0], 'manufacturer', '') or ""
-        datasheet = getattr(comps[0], 'datasheet_url', '') or ""
-        writer.writerow([ref, value, footprint, part_name, manufacturer, len(comps), datasheet])
+        datasheet = _get_datasheet(comps[0])
+        writer.writerow([
+            _sanitize_csv_cell(ref),
+            _sanitize_csv_cell(value),
+            _sanitize_csv_cell(footprint),
+            _sanitize_csv_cell(part_name),
+            _sanitize_csv_cell(manufacturer),
+            len(comps),
+            _sanitize_csv_cell(datasheet),
+        ])
     
     return output.getvalue()
 
