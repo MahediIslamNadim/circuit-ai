@@ -1,5 +1,20 @@
-"""Block diagram service - generates Mermaid diagrams from circuit JSON."""
+"""Block diagram service - generates safe Mermaid diagrams from circuit JSON."""
+import re
 from app.models.circuit import CircuitJSON
+
+_NON_ID_RE = re.compile(r"[^A-Za-z0-9_]+")
+_MERMAID_RESERVED = frozenset({
+    "end",
+    "subgraph",
+    "graph",
+    "flowchart",
+    "click",
+    "class",
+    "classdef",
+    "style",
+    "linkstyle",
+    "direction",
+})
 
 
 def generate_block_diagram(circuit: CircuitJSON) -> str:
@@ -7,52 +22,50 @@ def generate_block_diagram(circuit: CircuitJSON) -> str:
 
     Returns Mermaid 'graph TD' (top-down) syntax showing:
     - Subgraphs for component categories (MCU, Power, Passives, Connectors, etc.)
-    - Nodes for each component with ref/value/footprint labels
+    - Nodes for each component with sanitized ref/value/footprint labels
     - Edges for connections between components
     """
-    # Accept both dict and Pydantic model
     if isinstance(circuit, dict):
         circuit = CircuitJSON(**circuit)
     lines = ["graph TD"]
 
-    # Group components by category
     categories = _categorize_components(circuit.components)
 
-    # Build subgraphs per category
     for cat_name, comps in categories.items():
         safe_cat = _safe_id(cat_name)
-        lines.append(f"    subgraph {safe_cat}[{cat_name}]")
+        safe_cat_label = _sanitize_mermaid_text(cat_name)
+        lines.append(f'    subgraph {safe_cat}["{safe_cat_label}"]')
         for comp in comps:
             node_id = _safe_id(comp.ref)
             label = _node_label(comp)
-            lines.append(f"        {node_id}[{label}]")
+            lines.append(f'        {node_id}["{label}"]')
         lines.append("    end")
 
-    # Add power net nodes
     if circuit.power_nets:
-        lines.append("    subgraph PowerNets[Power Nets]")
+        lines.append('    subgraph PowerNets["Power Nets"]')
         for net in circuit.power_nets:
             net_id = _safe_id(net)
-            lines.append(f"        {net_id}[{net}]")
+            net_label = _sanitize_mermaid_text(net)
+            lines.append(f'        {net_id}["{net_label}"]')
         lines.append("    end")
 
-    # Add connection edges
     for conn in circuit.connections:
         from_id = _safe_id(conn.from_ref)
         to_id = _safe_id(conn.to_ref)
-        net_label = conn.net_name or f"{conn.from_pin}-{conn.to_pin}"
-        lines.append(f"    {from_id} -->|{net_label}| {to_id}")
+        raw_label = conn.net_name or f"{conn.from_pin}-{conn.to_pin}"
+        net_label = _sanitize_edge_label(raw_label)
+        lines.append(f'    {from_id} -->|"{net_label}"| {to_id}')
 
-    # Connect power nets to components that need them
     for net in circuit.power_nets:
         net_id = _safe_id(net)
+        net_label = _sanitize_edge_label(net)
         for comp in circuit.components:
             if _component_needs_power(comp, net):
                 comp_id = _safe_id(comp.ref)
-                if net == "GND":
-                    lines.append(f"    {net_id} -.->|GND| {comp_id}")
+                if net.upper() == "GND":
+                    lines.append(f'    {net_id} -.->|"GND"| {comp_id}')
                 else:
-                    lines.append(f"    {net_id} -->|{net}| {comp_id}")
+                    lines.append(f'    {net_id} -->|"{net_label}"| {comp_id}')
 
     return "\n".join(lines)
 
@@ -97,18 +110,41 @@ def _get_category(comp) -> str:
 
 
 def _safe_id(name: str) -> str:
-    """Make a string safe for use as a Mermaid node ID."""
-    return name.replace(" ", "_").replace("-", "_").replace(".", "_").replace("/", "_")
+    """Make a string safe for use as a Mermaid node ID without syntax/keyword collisions."""
+    cleaned = _NON_ID_RE.sub("_", str(name or "")).strip("_")
+    if not cleaned:
+        return "node_unnamed"
+    if cleaned[0].isdigit() or cleaned.lower() in _MERMAID_RESERVED:
+        return f"node_{cleaned}"
+    return cleaned
+
+
+def _sanitize_mermaid_text(text: str) -> str:
+    """Escape characters that could break Mermaid quoted labels or inject directives/HTML."""
+    s = str(text or "").replace("\r", " ").replace("\n", " ")
+    s = (
+        s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("[", "(")
+        .replace("]", ")")
+    )
+    return " ".join(s.split())
+
+
+def _sanitize_edge_label(text: str) -> str:
+    """Sanitize Mermaid edge label text (also removes pipe delimiters)."""
+    return _sanitize_mermaid_text(text).replace("|", "/")
 
 
 def _node_label(comp) -> str:
-    """Create a display label for a component node."""
-    parts = [comp.ref]
+    """Create a sanitized display label for a component node."""
+    parts = [_sanitize_mermaid_text(comp.ref)]
     if comp.value:
-        parts.append(comp.value)
+        parts.append(_sanitize_mermaid_text(comp.value))
     if comp.footprint:
-        parts.append(comp.footprint)
-    # Mermaid uses <br/> for line breaks in node labels
+        parts.append(_sanitize_mermaid_text(comp.footprint))
     return "<br/>".join(parts)
 
 
@@ -116,15 +152,12 @@ def _component_needs_power(comp, net: str) -> bool:
     """Heuristic: does this component likely need this power net?"""
     if not comp.pins:
         return False
-    # If component has pins matching the net name
     for pin_name in comp.pins:
         if pin_name.upper() == net.upper():
             return True
-    # ICs typically need VCC
-    ref = comp.ref.upper()
+    ref = (comp.ref or "").upper()
     if net.upper() in ("VCC", "VDD", "3V3", "5V") and ref.startswith("U"):
         return True
-    # Capacitors near ICs often need GND
     if net.upper() == "GND" and (ref.startswith("C") or ref.startswith("U")):
         return True
     return False
