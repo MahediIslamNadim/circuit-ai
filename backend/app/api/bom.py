@@ -1,10 +1,12 @@
 """BOM (Bill of Materials) API endpoint."""
+import logging
+from typing import Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
-from typing import Optional
 from app.models.circuit import CircuitJSON
 from app.services.bom_service import generate_bom
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -41,5 +43,8 @@ async def create_bom(request: BOMRequest):
     try:
         bom = generate_bom(request.circuit_json)
         return BOMResponse(success=True, **bom)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to generate Bill of Materials")
+        raise HTTPException(status_code=500, detail="Failed to generate Bill of Materials")
