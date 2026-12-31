@@ -1,4 +1,5 @@
 """BOM service - generates Bill of Materials from circuit JSON."""
+import re
 from collections import defaultdict
 from app.models.circuit import CircuitJSON
 
@@ -157,6 +158,12 @@ PRICE_TABLE = {
     "PTS645SM43SMTR92": 0.10,
 }
 
+# Precomputed uppercase lookup (longest-first for deterministic partial matching)
+_PRICE_TABLE_UPPER = {k.upper(): v for k, v in PRICE_TABLE.items()}
+_PRICE_KEYS_BY_LENGTH = sorted(_PRICE_TABLE_UPPER.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+_REF_SORT_RE = re.compile(r"^([A-Za-z_]+)(\d+)(.*)$")
+
 # Default price for unknown parts
 DEFAULT_PRICE = 0.50
 
@@ -176,36 +183,50 @@ SUPPLIER_MAP = {
 }
 
 
+def _natural_ref_key(ref: str) -> tuple:
+    """Natural sort key so R2 sorts before R10."""
+    text = (ref or "").strip()
+    match = _REF_SORT_RE.match(text)
+    if match:
+        return (match.group(1).upper(), int(match.group(2)), match.group(3).upper())
+    return (text.upper(), 0, "")
+
+
 def generate_bom(circuit: CircuitJSON) -> dict:
     """Generate a Bill of Materials from circuit JSON.
 
     Returns a dict with:
-    - items: list of BOM line items (grouped by part_name + footprint)
+    - items: list of BOM line items (grouped by part_name + footprint + normalized value)
     - total_estimated_cost: sum of all item totals
     - currency: "USD"
     - component_count: total quantity of all components
     """
-    # Accept both dict and Pydantic model
     if isinstance(circuit, dict):
         circuit = CircuitJSON(**circuit)
-    # Group components by (part_name, footprint) tuple
+
+    # Group components by (part_name, footprint, normalized value) so distinct values
+    # sharing a generic part name (e.g. RES_0603 10k vs 4.7k) are never merged.
     groups = defaultdict(list)
     for comp in circuit.components:
-        key = (comp.part_name or "UNKNOWN", comp.footprint or "N/A")
+        part_name = (comp.part_name or "UNKNOWN").strip() or "UNKNOWN"
+        footprint = (comp.footprint or "N/A").strip() or "N/A"
+        norm_value = (comp.value or "").strip().lower()
+        key = (part_name, footprint, norm_value)
         groups[key].append(comp)
 
     items = []
-    for (part_name, footprint), comps in groups.items():
-        quantity = len(comps)
+    for (part_name, footprint, _norm_value), comps in groups.items():
+        sorted_comps = sorted(comps, key=lambda c: _natural_ref_key(c.ref))
+        quantity = len(sorted_comps)
         unit_price = _lookup_price(part_name)
         total_price = round(unit_price * quantity, 2)
-        category = _get_category(part_name, comps[0].ref)
+        category = _get_category(part_name, sorted_comps[0].ref)
         suppliers = SUPPLIER_MAP.get(category, ["Digikey", "Mouser", "LCSC"])
 
         items.append({
-            "ref": ", ".join(c.ref for c in comps),
+            "ref": ", ".join((c.ref or "").strip() for c in sorted_comps),
             "part_name": part_name,
-            "value": comps[0].value,
+            "value": sorted_comps[0].value,
             "footprint": footprint,
             "quantity": quantity,
             "unit_price": unit_price,
@@ -213,8 +234,8 @@ def generate_bom(circuit: CircuitJSON) -> dict:
             "suppliers": suppliers,
         })
 
-    # Sort by ref for consistent output
-    items.sort(key=lambda x: x["ref"])
+    # Natural sort by first designator for consistent output
+    items.sort(key=lambda x: _natural_ref_key(x["ref"].split(",")[0]))
 
     total_cost = round(sum(item["total_price"] for item in items), 2)
     total_qty = sum(item["quantity"] for item in items)
@@ -228,12 +249,13 @@ def generate_bom(circuit: CircuitJSON) -> dict:
 
 
 def _lookup_price(part_name: str) -> float:
-    """Look up price for a part. Falls back to default."""
-    if part_name in PRICE_TABLE:
-        return PRICE_TABLE[part_name]
-    # Try partial match
-    upper = part_name.upper()
-    for key, price in PRICE_TABLE.items():
+    """Case-insensitive exact lookup, then longest-key partial match, else default."""
+    upper = (part_name or "").strip().upper()
+    if not upper:
+        return DEFAULT_PRICE
+    if upper in _PRICE_TABLE_UPPER:
+        return _PRICE_TABLE_UPPER[upper]
+    for key, price in _PRICE_KEYS_BY_LENGTH:
         if key in upper or upper.startswith(key):
             return price
     return DEFAULT_PRICE
@@ -241,8 +263,8 @@ def _lookup_price(part_name: str) -> float:
 
 def _get_category(part_name: str, ref: str) -> str:
     """Determine component category for supplier lookup."""
-    name = part_name.upper()
-    ref_upper = ref.upper()
+    name = (part_name or "").upper()
+    ref_upper = (ref or "").strip().upper()
 
     if any(kw in name for kw in ["STM32", "MCU", "ESP", "ARDUINO", "FPGA", "CPU", "PROCESSOR"]):
         return "MCU/Processor"
