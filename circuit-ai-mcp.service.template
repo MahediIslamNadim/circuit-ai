@@ -1,0 +1,27 @@
+# Circuit AI MCP Server systemd unit template (Ubuntu / Debian VPS)
+#
+# Install steps:
+#   1. Replace __USER__ and __WORKDIR__ with your Linux username and repo path
+#   2. sudo cp circuit-ai-mcp.service.template /etc/systemd/system/circuit-ai-mcp.service
+#   3. sudo systemctl daemon-reload
+#   4. sudo systemctl enable --now circuit-ai-mcp
+#   5. sudo systemctl status circuit-ai-mcp
+
+[Unit]
+Description=Circuit AI Gemini MCP Server (Streamable HTTP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__WORKDIR__
+EnvironmentFile=__WORKDIR__/.env.mcp
+ExecStart=__WORKDIR__/.venv-mcp/bin/python __WORKDIR__/mcp_server.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
